@@ -80,7 +80,7 @@ ExitGuard 所有网络防护规则均支持**随软件运行自动生效、退�
 ## 快速开始
 
 ### 方式一：直接运行 Windows 便携版（普通用户推荐）
-1. 前往 [Releases 页面](https://github.com/1259133173one11-sudo/ExitGuard/releases/latest) 下载单文件便携版 **`ExitGuard-Portable-1.9.1.exe`**，或下载绿色压缩包 **`ExitGuard-v1.9.1-win-x64.zip`** 解压后运行根目录的 `ExitGuard.exe`。
+1. 前往 [Releases 页面](https://github.com/imone11/ExitGuard/releases/latest) 下载单文件便携版 **`ExitGuard-Portable-1.9.1.exe`**，或下载绿色压缩包 **`ExitGuard-v1.9.1-win-x64.zip`** 解压后运行根目录的 `ExitGuard.exe`。
 2. **右键 → 以管理员身份运行**（防火墙防漏流、hosts 熔断与时区对齐需要 Windows 管理员权限；非管理员模式仍可使用全部只读探测、报告导出、元数据清洗与隔离浏览器功能）。
 3. 正常启动你自己的代理软件（如 `v2rayN` 或 `Clash Verge Rev` 的 TUN 模式），ExitGuard 会自动进入守护状态。
 4. 点击右上角关闭按钮会**最小化到系统托盘**继续后台守护；右键托盘图标可「在浏览器中打开本地面板」、「以管理员身份重启」或彻底退出（退出时自动清除所有运行期防火墙规则）。
@@ -91,7 +91,7 @@ ExitGuard 所有网络防护规则均支持**随软件运行自动生效、退�
 
 ```powershell
 # 1. 克隆仓库并安装依赖
-git clone https://github.com/1259133173one11-sudo/ExitGuard.git
+git clone https://github.com/imone11/ExitGuard.git
 cd ExitGuard
 npm install
 
