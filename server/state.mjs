@@ -17,12 +17,20 @@ export const DEFAULT_SETTINGS = {
   monitorEnabled: true,
   monitorIntervalSec: 10,
   autoSessionGuard: true,
+  persistAntiDirectOnExit: true,
   keepLockOnExit: false,
   driftHardCut: false,
+  failClosedRestricted: true,
+  driftDebounceCount: 2,
+  autoRecoverOnCompliant: true,
+  noDirectFallback: true,
+  desktopNotifications: true,
   firewallQuic: true,
   firewallIpv6: false,
   firewallUdpLeak: true,
   firewallPhysicalAntiDirect: true,
+  firewallPerAppBlock: true,
+  killGuiAppsOnTrip: false,
   proxyGroupName: 'AI-Dedicated',
   maskSensitiveInReport: true,
   anchor: {
@@ -32,12 +40,17 @@ export const DEFAULT_SETTINGS = {
     city: '',
     ip: '',
     lockedAt: null
+  },
+  platformPolicies: {
+    claude: { enabled: false, allowedCountries: [], allowedIps: [] },
+    openai: { enabled: false, allowedCountries: [], allowedIps: [] },
+    gemini: { enabled: false, allowedCountries: [], allowedIps: [] }
   }
 };
 
 export function createInitialState() {
   return {
-    version: 4,
+    version: 9,
     settings: structuredClone(DEFAULT_SETTINGS),
     protection: {
       active: false,
@@ -46,6 +59,10 @@ export function createInitialState() {
       firewallRules: [],
       originalTimezone: null,
       appliedTimezone: null,
+      originalGeoId: null,
+      appliedGeoId: null,
+      originalLocationConsent: null,
+      locationConsentDenied: false,
       managedBrowserPid: null,
       lastBackupId: null
     },
@@ -110,6 +127,11 @@ export function loadState() {
       anchor: {
         ...initial.settings.anchor,
         ...(raw.settings?.anchor || {})
+      },
+      platformPolicies: {
+        claude: { ...initial.settings.platformPolicies.claude, ...(raw.settings?.platformPolicies?.claude || {}) },
+        openai: { ...initial.settings.platformPolicies.openai, ...(raw.settings?.platformPolicies?.openai || {}) },
+        gemini: { ...initial.settings.platformPolicies.gemini, ...(raw.settings?.platformPolicies?.gemini || {}) }
       }
     };
     // Upgrade older state versions smoothly
@@ -125,12 +147,29 @@ export function loadState() {
         migratedSettings.monitorIntervalSec = 10;
       }
     }
+    if (!raw.version || raw.version < 6) {
+      migratedSettings.failClosedRestricted = migratedSettings.failClosedRestricted ?? true;
+      migratedSettings.driftDebounceCount = migratedSettings.driftDebounceCount ?? 2;
+      migratedSettings.autoRecoverOnCompliant = migratedSettings.autoRecoverOnCompliant ?? true;
+      migratedSettings.noDirectFallback = migratedSettings.noDirectFallback ?? true;
+      migratedSettings.desktopNotifications = migratedSettings.desktopNotifications ?? true;
+      migratedSettings.firewallPerAppBlock = migratedSettings.firewallPerAppBlock ?? true;
+    }
+    if (!raw.version || raw.version < 7) {
+      migratedSettings.killGuiAppsOnTrip = migratedSettings.killGuiAppsOnTrip ?? false;
+    }
+    if (!raw.version || raw.version < 8) {
+      migratedSettings.autoSessionGuard = true;
+    }
+    if (!raw.version || raw.version < 9) {
+      migratedSettings.persistAntiDirectOnExit = migratedSettings.persistAntiDirectOnExit ?? true;
+    }
     const driftEvents = pruneWindowEvents(raw.driftEvents, 24);
     const tunDropEvents = pruneWindowEvents(raw.tunDropEvents, 24);
     return {
       ...initial,
       ...raw,
-      version: 5,
+      version: 9,
       settings: migratedSettings,
       protection: {
         ...initial.protection,

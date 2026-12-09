@@ -3,9 +3,7 @@ const PLATFORM_DOMAINS = {
     'anthropic.com',
     'claude.ai',
     'claude.com',
-    'claudeusercontent.com',
-    'statsigapi.net',
-    'sentry.io'
+    'claudeusercontent.com'
   ],
   openai: [
     'openai.com',
@@ -26,9 +24,9 @@ const PLATFORM_DOMAINS = {
 };
 
 const PLATFORM_PROCESSES = {
-  claude: ['Claude.exe', 'claude.exe'],
-  openai: ['ChatGPT.exe', 'codex.exe'],
-  gemini: ['gemini.exe']
+  claude: ['Claude.exe', 'claude.exe', 'cowork-svc.exe'],
+  openai: ['Codex.exe', 'ChatGPT.exe', 'codex.exe'],
+  gemini: ['Antigravity.exe', 'language_server.exe', 'agy.exe', 'gemini.exe']
 };
 
 export function generateClashRules({
@@ -72,19 +70,38 @@ export function generateClashRules({
   ].join('\n');
 
   const jsOverride = `// ExitGuard 出口卫士 — Clash Verge Rev / FlClash 覆写脚本 (Override JS)
-// 在订阅覆写脚本中粘贴此函数，自动将 AI 域名置顶并锁定到 "${safeGroup}" 策略组
+// 在订阅覆写脚本中粘贴此函数，自动将 AI 域名/进程置顶并锁定到 "${safeGroup}" 策略组
 function main(config) {
   const targetGroup = ${JSON.stringify(safeGroup)};
   const prependRules = ${JSON.stringify(pureRules, null, 4)};
+
+  // 若订阅中原本不存在 "${safeGroup}" 策略组，自动补建（避免 Mihomo/Clash 加载报错）
+  config['proxy-groups'] = Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : [];
+  const hasGroup = config['proxy-groups'].some((g) => g && g.name === targetGroup);
+  if (!hasGroup) {
+    const existingGroupNames = config['proxy-groups'].map((g) => g && g.name).filter(Boolean);
+    const proxyNames = Array.isArray(config.proxies) ? config.proxies.map((p) => p && p.name).filter(Boolean) : [];
+    const fallbackProxies = [...existingGroupNames.slice(0, 3), ...proxyNames.slice(0, 20)];
+    if (fallbackProxies.length > 0) {
+      config['proxy-groups'].unshift({
+        name: targetGroup,
+        type: 'select',
+        proxies: fallbackProxies
+      });
+    }
+  }
 
   config.rules = Array.isArray(config.rules) ? config.rules : [];
   const existing = new Set(config.rules);
   const toAdd = prependRules.filter((r) => !existing.has(r));
   config.rules = [...toAdd, ...config.rules];
 
-  // 建议关闭 IPv6 或确保 DNS 不向国内明文泄露
+  // 开启 respect-rules 时补齐 proxy-server-nameserver 防止 Mihomo 校验失败
   if (config.dns && typeof config.dns === 'object') {
     config.dns['respect-rules'] = true;
+    if (!Array.isArray(config.dns['proxy-server-nameserver']) || config.dns['proxy-server-nameserver'].length === 0) {
+      config.dns['proxy-server-nameserver'] = ['223.5.5.5', '119.29.29.29'];
+    }
   }
   return config;
 }

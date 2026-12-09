@@ -1,27 +1,16 @@
 import os from 'node:os';
 import net from 'node:net';
-import dgram from 'node:dgram';
-import dns from 'node:dns';
 import tls from 'node:tls';
 import https from 'node:https';
 import http from 'node:http';
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { isFakeIp, isOfflineCnCandidate, isPublicRoutableIp } from './ipUtils.mjs';
+import { evaluateUdp53Results, parseStunXorMappedAddress, probeStunUdp, probeUdp53Dns } from './dnsStunProbes.mjs';
+
+export { evaluateUdp53Results, isFakeIp, isOfflineCnCandidate, isPublicRoutableIp, parseStunXorMappedAddress, probeStunUdp, probeUdp53Dns };
 
 const execFileAsync = promisify(execFile);
-
-const CN_PREFIXES_OFFLINE = [
-  /^1\.0\.[12389]\./, /^14\./, /^27\./, /^36\./, /^39\./, /^42\./, /^49\./,
-  /^58\./, /^59\./, /^60\./, /^61\./, /^101\./, /^106\./, /^110\./, /^111\./,
-  /^112\./, /^113\./, /^114\./, /^115\./, /^116\./, /^117\./, /^118\./, /^119\./,
-  /^120\./, /^121\./, /^122\./, /^123\./, /^124\./, /^125\./, /^180\./, /^182\./,
-  /^183\./, /^202\.9[6-9]\./, /^218\./, /^219\./, /^220\./, /^221\./, /^222\./, /^223\./
-];
-
-export function isOfflineCnCandidate(ip = '') {
-  return CN_PREFIXES_OFFLINE.some((re) => re.test(ip));
-}
 
 const TUN_KEYWORDS = /(tun|wintun|clash|flclash|mihomo|sing-box|singbox|meta|wireguard|utun|nekobox|shadowrocket|v2ray|nekoray|surge)/i;
 
@@ -108,8 +97,8 @@ export async function detectWindowsProxy() {
         ).split('=').slice(1).join('=')
       : systemProxyServer;
     effectiveProxyUrl = /^https?:\/\//i.test(clean) || /^socks/i.test(clean) ? clean : `http://${clean}`;
-  } else if (envProxy.HTTPS_PROXY || envProxy.HTTP_PROXY) {
-    effectiveProxyUrl = envProxy.HTTPS_PROXY || envProxy.HTTP_PROXY;
+  } else if (envProxy.HTTPS_PROXY || envProxy.HTTP_PROXY || envProxy.ALL_PROXY) {
+    effectiveProxyUrl = envProxy.HTTPS_PROXY || envProxy.HTTP_PROXY || envProxy.ALL_PROXY;
   }
 
   return {
@@ -143,6 +132,21 @@ export function getPhysicalIpv4Interfaces(excludeNames = new Set()) {
       if (a.family !== 'IPv4' || a.internal) continue;
       if (/^(169\.254\.|198\.1[89]\.|127\.)/.test(a.address)) continue;
       list.push({ iface: name, ip: a.address });
+    }
+  }
+  return list;
+}
+
+export function getPhysicalIpv6Interfaces(excludeNames = new Set()) {
+  const ifaces = os.networkInterfaces();
+  const list = [];
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    if (!addrs || excludeNames.has(name) || TUN_KEYWORDS.test(name)) continue;
+    for (const a of addrs) {
+      if (a.family !== 'IPv6' || a.internal) continue;
+      const cleanIp = String(a.address || '').split('%')[0].trim();
+      if (!isPublicRoutableIp(cleanIp)) continue;
+      list.push({ iface: name, ip: cleanIp });
     }
   }
   return list;
@@ -334,270 +338,147 @@ export async function probeDirectIpv6() {
   };
 }
 
-function buildDnsQueryPacket(domain) {
-  const txid = crypto.randomBytes(2);
-  const header = Buffer.from([
-    txid[0], txid[1],
-    0x01, 0x00, // standard query, recursion desired
-    0x00, 0x01, // QDCOUNT = 1
-    0x00, 0x00, // ANCOUNT = 0
-    0x00, 0x00, // NSCOUNT = 0
-    0x00, 0x00  // ARCOUNT = 0
-  ]);
-  const labels = domain.split('.').map((part) => {
-    const buf = Buffer.from(part, 'ascii');
-    return Buffer.concat([Buffer.from([buf.length]), buf]);
-  });
-  const question = Buffer.concat([...labels, Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01])]);
-  return { txid, packet: Buffer.concat([header, question]) };
-}
-
-function parseDnsARecords(msg) {
-  if (msg.length < 12) return [];
-  const qd = msg.readUInt16BE(4);
-  const an = msg.readUInt16BE(6);
-  let off = 12;
-  for (let i = 0; i < qd && off < msg.length; i++) {
-    while (off < msg.length && msg[off] !== 0) {
-      if ((msg[off] & 0xc0) === 0xc0) {
-        off += 2;
-        break;
-      }
-      off += msg[off] + 1;
+/**
+ * Pure Node.js SOCKS5 CONNECT handshake (ATYP=0x03 domain name so DNS resolves remotely via proxy).
+ */
+export function openSocks5Tunnel(proxyUrl, targetHost, targetPort, timeoutMs = 4500) {
+  return new Promise((resolve, reject) => {
+    let pUrl;
+    try {
+      pUrl = new URL(proxyUrl);
+    } catch {
+      reject(new Error('INVALID_SOCKS5_URL'));
+      return;
     }
-    if (off < msg.length && msg[off] === 0) off += 1;
-    off += 4;
-  }
-  const ips = [];
-  for (let i = 0; i < an && off + 12 <= msg.length; i++) {
-    if ((msg[off] & 0xc0) === 0xc0) {
-      off += 2;
-    } else {
-      while (off < msg.length && msg[off] !== 0) off += msg[off] + 1;
-      off += 1;
-    }
-    if (off + 10 > msg.length) break;
-    const type = msg.readUInt16BE(off);
-    const rdlen = msg.readUInt16BE(off + 8);
-    off += 10;
-    if (type === 1 && rdlen === 4 && off + 4 <= msg.length) {
-      ips.push(`${msg[off]}.${msg[off + 1]}.${msg[off + 2]}.${msg[off + 3]}`);
-    }
-    off += rdlen;
-  }
-  return ips;
-}
 
-function sendUdpDnsProbe(serverIp, label, domain = 'example.com', bindAddr = null, timeoutMs = 2000) {
-  return new Promise((resolve) => {
-    const started = Date.now();
-    const { txid, packet } = buildDnsQueryPacket(domain);
-    const sock = dgram.createSocket('udp4');
-    let done = false;
+    const proxyHost = pUrl.hostname;
+    const proxyPort = Number(pUrl.port) || 1080;
+    const username = decodeURIComponent(pUrl.username || '');
+    const password = decodeURIComponent(pUrl.password || '');
+    const hasAuth = Boolean(username || password);
 
-    const finish = (responded, detail, ips = []) => {
-      if (done) return;
-      done = true;
+    const socket = net.connect({ host: proxyHost, port: proxyPort });
+    let settled = false;
+    let stage = 'greeting';
+    let buf = Buffer.alloc(0);
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error('SOCKS5_TIMEOUT'));
+    }, timeoutMs);
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      try { sock.close(); } catch {}
-      resolve({ serverIp, label, domain, bindAddr, responded, ips, latencyMs: Date.now() - started, detail });
+      socket.destroy();
+      reject(err instanceof Error ? err : new Error(String(err)));
     };
 
-    const timer = setTimeout(() => finish(false, 'TIMEOUT / BLOCKED'), timeoutMs);
-    sock.on('error', (err) => finish(false, err.code || err.message));
-    sock.on('message', (msg) => {
-      if (msg.length >= 12 && msg[0] === txid[0] && msg[1] === txid[1]) {
-        const ips = parseDnsARecords(msg);
-        finish(true, ips.length > 0 ? `返回 ${ips.join(', ')}` : `收到响应 (${msg.length}B)`, ips);
-      }
-    });
-
-    const doSend = () => {
-      sock.send(packet, 53, serverIp, (err) => {
-        if (err) finish(false, err.code || err.message);
-      });
-    };
-    if (bindAddr) {
-      sock.bind(0, bindAddr, doSend);
-    } else {
-      doSend();
-    }
-  });
-}
-
-export async function probeUdp53Dns(physicalIfaces = []) {
-  const phys = physicalIfaces[0] || null;
-  const tasks = [
-    sendUdpDnsProbe('1.1.1.1', '默认路由 DNS 出口溯源 (whoami.akamai.net)', 'whoami.akamai.net'),
-    sendUdpDnsProbe('223.5.5.5', '默认路由 AI 域名测试 (claude.ai)', 'claude.ai')
-  ];
-  if (phys) {
-    tasks.push(sendUdpDnsProbe('223.5.5.5', `物理网卡直连 223.5.5.5 (${phys.ip})`, 'example.com', phys.ip));
-  }
-
-  const results = await Promise.all(tasks);
-  const whoamiRes = results[0];
-  const claudeRes = results[1];
-  const physDirectRes = results[2] || null;
-
-  const physicalDirectLeaked = Boolean(physDirectRes?.responded);
-  const dnsEgressIp = whoamiRes?.ips?.[0] || '';
-  const splitDnsCnEgress = Boolean(dnsEgressIp && isOfflineCnCandidate(dnsEgressIp));
-  const anyResponded = results.some((r) => r.responded);
-
-  let status = 'ok';
-  let summary = '明文 UDP/53 探测未直连响应（无明文 DNS 泄漏）';
-
-  if (physicalDirectLeaked) {
-    status = 'risk';
-    summary = `物理网卡 (${phys.ip}) 可绕过代理直连 223.5.5.5 明文 UDP/53，存在真实 DNS 泄漏风险！`;
-  } else if (splitDnsCnEgress) {
-    status = 'warn';
-    const aiNote = claudeRes?.ips?.length ? `AI 域名 (claude.ai → ${claudeRes.ips[0]}) 正常走代理` : 'AI 域名走代理规则';
-    summary = `物理网卡明文直连已阻断，UDP/53 已由 TUN 劫持；但未命中代理规则的域名 DNS 出口位于国内 (${dnsEgressIp})，${aiNote}`;
-  } else if (dnsEgressIp) {
-    status = 'ok';
-    summary = `UDP/53 由代理接管且 DNS 出口位于海外 (${dnsEgressIp})，物理网卡明文直连已阻断`;
-  } else if (claudeRes?.responded) {
-    status = 'ok';
-    summary = 'UDP/53 已由本地 TUN 代理劫持接管（物理网卡明文直连已阻断）';
-  }
-
-  return {
-    status,
-    cnResponded: physicalDirectLeaked,
-    physicalDirectLeaked,
-    splitDnsCnEgress,
-    dnsEgressIp,
-    anyResponded,
-    results,
-    summary
-  };
-}
-
-function parseStunXorMappedAddress(msg) {
-  if (msg.length < 20) return null;
-  const magicCookie = 0x2112a442;
-  if (msg.readUInt32BE(4) !== magicCookie) return null;
-  let offset = 20;
-  while (offset + 4 <= msg.length) {
-    const attrType = msg.readUInt16BE(offset);
-    const attrLen = msg.readUInt16BE(offset + 2);
-    const valueStart = offset + 4;
-    if (valueStart + attrLen > msg.length) break;
-
-    if (attrType === 0x0020 && attrLen >= 8) {
-      // XOR-MAPPED-ADDRESS
-      const family = msg[valueStart + 1];
-      if (family === 0x01) {
-        const port = msg.readUInt16BE(valueStart + 2) ^ (magicCookie >>> 16);
-        const xip = msg.readUInt32BE(valueStart + 4) ^ magicCookie;
-        const ip = `${(xip >>> 24) & 255}.${(xip >>> 16) & 255}.${(xip >>> 8) & 255}.${xip & 255}`;
-        return { ip, port, attr: 'XOR-MAPPED-ADDRESS' };
-      }
-    } else if (attrType === 0x0001 && attrLen >= 8) {
-      // MAPPED-ADDRESS
-      const family = msg[valueStart + 1];
-      if (family === 0x01) {
-        const port = msg.readUInt16BE(valueStart + 2);
-        const ip = `${msg[valueStart + 4]}.${msg[valueStart + 5]}.${msg[valueStart + 6]}.${msg[valueStart + 7]}`;
-        return { ip, port, attr: 'MAPPED-ADDRESS' };
-      }
-    }
-    offset = valueStart + ((attrLen + 3) & ~3);
-  }
-  return null;
-}
-
-async function sendStunProbe(host, port, bindAddr = null, scopeLabel = '默认路由', timeoutMs = 2200) {
-  const started = Date.now();
-  let ip;
-  try {
-    const resolved = await dns.promises.lookup(host, { family: 4 });
-    ip = resolved.address;
-  } catch (err) {
-    return { host, port, bindAddr, scopeLabel, responded: false, mappedIp: null, latencyMs: Date.now() - started, detail: `DNS失败: ${err.code || err.message}` };
-  }
-
-  return new Promise((resolve) => {
-    const sock = dgram.createSocket('udp4');
-    const txid = crypto.randomBytes(12);
-    const req = Buffer.alloc(20);
-    req.writeUInt16BE(0x0001, 0); // Binding Request
-    req.writeUInt16BE(0x0000, 2); // Length 0
-    req.writeUInt32BE(0x2112a442, 4); // Magic Cookie
-    txid.copy(req, 8);
-
-    let done = false;
-    const finish = (responded, mappedIp, detail) => {
-      if (done) return;
-      done = true;
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      try { sock.close(); } catch {}
-      resolve({ host, port, bindAddr, scopeLabel, serverIp: ip, responded, mappedIp, latencyMs: Date.now() - started, detail });
+      socket.removeListener('data', onData);
+      socket.removeListener('error', onError);
+      socket.removeListener('close', onClose);
+      resolve(socket);
     };
 
-    const timer = setTimeout(() => finish(false, null, 'TIMEOUT / BLOCKED'), timeoutMs);
-    sock.on('error', (err) => finish(false, null, err.code || err.message));
-    sock.on('message', (msg) => {
-      if (msg.length >= 20 && msg.subarray(8, 20).equals(txid)) {
-        const parsed = parseStunXorMappedAddress(msg);
-        if (parsed) {
-          finish(true, parsed.ip, `反射地址 ${parsed.ip}:${parsed.port}`);
-        } else {
-          finish(true, null, '收到 STUN 响应但无 IPv4 反射地址');
+    const sendConnect = () => {
+      stage = 'connect';
+      const hostBuf = Buffer.from(targetHost, 'utf8');
+      if (hostBuf.length > 255) {
+        fail(new Error('SOCKS5_HOST_TOO_LONG'));
+        return;
+      }
+      const req = Buffer.alloc(4 + 1 + hostBuf.length + 2);
+      req[0] = 0x05; // VER
+      req[1] = 0x01; // CMD = CONNECT
+      req[2] = 0x00; // RSV
+      req[3] = 0x03; // ATYP = DOMAINNAME (remote DNS resolution)
+      req[4] = hostBuf.length;
+      hostBuf.copy(req, 5);
+      req.writeUInt16BE(Number(targetPort) || 443, 5 + hostBuf.length);
+      socket.write(req);
+    };
+
+    const onError = (err) => fail(new Error(err.code || err.message || 'SOCKS5_SOCKET_ERROR'));
+    const onClose = () => fail(new Error('SOCKS5_CLOSED_PREMATURELY'));
+
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+
+      if (stage === 'greeting') {
+        if (buf.length < 2) return;
+        const ver = buf[0];
+        const method = buf[1];
+        buf = buf.subarray(2);
+        if (ver !== 0x05) return fail(new Error('SOCKS5_BAD_VERSION'));
+        if (method === 0x00) {
+          sendConnect();
+          return;
         }
+        if (method === 0x02 && hasAuth) {
+          stage = 'auth';
+          const uBuf = Buffer.from(username, 'utf8');
+          const pBuf = Buffer.from(password, 'utf8');
+          const authReq = Buffer.concat([
+            Buffer.from([0x01, uBuf.length]),
+            uBuf,
+            Buffer.from([pBuf.length]),
+            pBuf
+          ]);
+          socket.write(authReq);
+          return;
+        }
+        return fail(new Error(`SOCKS5_AUTH_REJECTED_${method}`));
       }
-    });
-    const doSend = () => {
-      sock.send(req, port, ip, (err) => {
-        if (err) finish(false, null, err.code || err.message);
-      });
+
+      if (stage === 'auth') {
+        if (buf.length < 2) return;
+        const status = buf[1];
+        buf = buf.subarray(2);
+        if (status !== 0x00) return fail(new Error('SOCKS5_AUTH_FAILED'));
+        sendConnect();
+        return;
+      }
+
+      if (stage === 'connect') {
+        if (buf.length < 4) return;
+        const ver = buf[0];
+        const rep = buf[1];
+        const atyp = buf[3];
+        if (ver !== 0x05) return fail(new Error('SOCKS5_BAD_REPLY_VER'));
+        if (rep !== 0x00) return fail(new Error(`SOCKS5_CONNECT_FAILED_${rep}`));
+        let needed = 4;
+        if (atyp === 0x01) needed += 4 + 2;
+        else if (atyp === 0x04) needed += 16 + 2;
+        else if (atyp === 0x03) {
+          if (buf.length < 5) return;
+          needed += 1 + buf[4] + 2;
+        } else {
+          return fail(new Error(`SOCKS5_BAD_ATYP_${atyp}`));
+        }
+        if (buf.length < needed) return;
+        succeed();
+      }
     };
-    if (bindAddr) {
-      sock.bind(0, bindAddr, doSend);
-    } else {
-      doSend();
-    }
+
+    socket.on('error', onError);
+    socket.on('close', onClose);
+    socket.on('data', onData);
+    socket.on('connect', () => {
+      const methods = hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]);
+      socket.write(methods);
+    });
   });
 }
 
-export async function probeStunUdp(expectedExitIp = '', physicalIfaces = []) {
-  const phys = physicalIfaces[0] || null;
-  const tasks = [
-    sendStunProbe('stun.cloudflare.com', 3478, null, '默认路由'),
-    sendStunProbe('stun.l.google.com', 19302, null, '默认路由')
-  ];
-  if (phys) {
-    tasks.push(sendStunProbe('stun.cloudflare.com', 3478, phys.ip, `物理网卡 ${phys.iface}`));
-  }
-
-  const results = await Promise.all(tasks);
-  const defaultMappedIps = [...new Set(results.filter((r) => !r.bindAddr).map((r) => r.mappedIp).filter(Boolean))];
-  const physicalMappedIps = [...new Set(results.filter((r) => Boolean(r.bindAddr)).map((r) => r.mappedIp).filter(Boolean))];
-  const mappedIps = [...new Set([...defaultMappedIps, ...physicalMappedIps])];
-
-  const defaultMismatched = defaultMappedIps.filter((ip) => !expectedExitIp || ip !== expectedExitIp);
-  const physicalMismatched = physicalMappedIps.filter((ip) => !expectedExitIp || ip !== expectedExitIp);
-
-  let status = 'ok';
-  let summary = '默认路由与物理网卡 STUN UDP 探测均未获反射 IP（UDP 漏流已阻断）';
-
-  if (defaultMismatched.length > 0 && expectedExitIp) {
-    status = 'risk';
-    summary = `默认路由 STUN UDP 暴露了与出口不一致的 IP：${defaultMismatched.join(', ')}（出口为 ${expectedExitIp}）`;
-  } else if (physicalMismatched.length > 0 && phys) {
-    status = 'warn';
-    summary = `默认路由 UDP 已阻断，但绑定物理网卡 (${phys.ip}) 可绕过 TUN 反射真实 IP：${physicalMismatched.join(', ')}（已装 WebRTC 防护的浏览器不受影响，无扩展的桌面客户端存在泄露风险）`;
-  } else if (mappedIps.length > 0) {
-    status = 'ok';
-    summary = `STUN UDP 反射 IP 与当前代理出口一致 (${mappedIps.join(', ')})`;
-  }
-
-  return { status, mappedIps, defaultMappedIps, physicalMappedIps, results, summary };
-}
-
-export function httpsRequestViaOptionalProxy(targetUrl, proxyUrl = '', timeoutMs = 4500, method = 'GET') {
+export function httpsRequestViaOptionalProxy(targetUrl, proxyUrl = '', timeoutMs = 4500, method = 'GET', options = {}) {
+  const allowDirect = options.allowDirect !== false;
   return new Promise((resolve) => {
     const started = Date.now();
     const u = new URL(targetUrl);
@@ -606,6 +487,57 @@ export function httpsRequestViaOptionalProxy(targetUrl, proxyUrl = '', timeoutMs
       if (settled) return;
       settled = true;
       resolve({ ...res, latencyMs: Date.now() - started });
+    };
+
+    const runHttpsOverSocket = (rawSocket, viaLabel) => {
+      const tlsSocket = tls.connect({
+        socket: rawSocket,
+        servername: u.hostname
+      });
+      const req = https.request(
+        {
+          hostname: u.hostname,
+          port: u.port || 443,
+          path: u.pathname + u.search,
+          method,
+          createConnection: () => tlsSocket,
+          timeout: timeoutMs,
+          maxHeaderSize: 65536,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+            Accept: 'application/json,text/plain,*/*'
+          }
+        },
+        (httpsRes) => {
+          const chunks = [];
+          let total = 0;
+          httpsRes.on('data', (c) => {
+            if (total < 65536) {
+              chunks.push(c);
+              total += c.length;
+            }
+          });
+          httpsRes.on('end', () => {
+            finish({
+              ok: true,
+              statusCode: httpsRes.statusCode || 0,
+              headers: httpsRes.headers || {},
+              body: Buffer.concat(chunks).toString('utf8'),
+              via: viaLabel
+            });
+          });
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy();
+        tlsSocket.destroy();
+        finish({ ok: false, statusCode: 0, error: 'TIMEOUT', via: viaLabel });
+      });
+      req.on('error', (err) => {
+        tlsSocket.destroy();
+        finish({ ok: false, statusCode: 0, error: err.code || err.message, via: viaLabel });
+      });
+      req.end();
     };
 
     const doDirect = () => {
@@ -652,17 +584,43 @@ export function httpsRequestViaOptionalProxy(targetUrl, proxyUrl = '', timeoutMs
       req.end();
     };
 
-    if (!proxyUrl || !/^https?:\/\//i.test(proxyUrl)) {
+    const trimmedProxy = (proxyUrl || '').trim();
+    if (!trimmedProxy) {
+      if (!allowDirect) {
+        finish({ ok: false, statusCode: 0, error: 'DIRECT_BLOCKED_NO_PROXY', via: 'blocked' });
+        return;
+      }
       doDirect();
+      return;
+    }
+
+    // Strict No-Direct-Fallback: once a proxy URL is supplied, NEVER silently fall back to doDirect()!
+    if (/^socks5h?:\/\/|^socks:\/\//i.test(trimmedProxy)) {
+      openSocks5Tunnel(trimmedProxy, u.hostname, Number(u.port) || 443, timeoutMs)
+        .then((sock) => runHttpsOverSocket(sock, trimmedProxy))
+        .catch((err) => {
+          finish({ ok: false, statusCode: 0, error: err.message || 'SOCKS5_ERROR', via: trimmedProxy });
+        });
+      return;
+    }
+
+    if (!/^https?:\/\//i.test(trimmedProxy)) {
+      finish({ ok: false, statusCode: 0, error: 'UNSUPPORTED_PROXY_SCHEME', via: trimmedProxy });
       return;
     }
 
     let pUrl;
     try {
-      pUrl = new URL(proxyUrl);
+      pUrl = new URL(trimmedProxy);
     } catch {
-      doDirect();
+      finish({ ok: false, statusCode: 0, error: 'INVALID_PROXY_URL', via: trimmedProxy });
       return;
+    }
+
+    const connectHeaders = {};
+    if (pUrl.username || pUrl.password) {
+      const token = Buffer.from(`${decodeURIComponent(pUrl.username)}:${decodeURIComponent(pUrl.password)}`).toString('base64');
+      connectHeaders['Proxy-Authorization'] = `Basic ${token}`;
     }
 
     const connectReq = http.request({
@@ -670,83 +628,40 @@ export function httpsRequestViaOptionalProxy(targetUrl, proxyUrl = '', timeoutMs
       port: Number(pUrl.port) || 80,
       method: 'CONNECT',
       path: `${u.hostname}:${u.port || 443}`,
+      headers: connectHeaders,
       timeout: timeoutMs
     });
 
     connectReq.on('connect', (res, socket) => {
       if (res.statusCode !== 200) {
         socket.destroy();
-        finish({ ok: false, statusCode: res.statusCode || 0, error: `PROXY_CONNECT_${res.statusCode}`, via: proxyUrl });
+        finish({ ok: false, statusCode: res.statusCode || 0, error: `PROXY_CONNECT_${res.statusCode}`, via: trimmedProxy });
         return;
       }
-      const tlsSocket = tls.connect({
-        socket,
-        servername: u.hostname
-      });
-      const req = https.request(
-        {
-          hostname: u.hostname,
-          port: u.port || 443,
-          path: u.pathname + u.search,
-          method,
-          createConnection: () => tlsSocket,
-          timeout: timeoutMs,
-          maxHeaderSize: 65536,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
-            Accept: 'application/json,text/plain,*/*'
-          }
-        },
-        (httpsRes) => {
-          const chunks = [];
-          let total = 0;
-          httpsRes.on('data', (c) => {
-            if (total < 65536) {
-              chunks.push(c);
-              total += c.length;
-            }
-          });
-          httpsRes.on('end', () => {
-            finish({
-              ok: true,
-              statusCode: httpsRes.statusCode || 0,
-              headers: httpsRes.headers || {},
-              body: Buffer.concat(chunks).toString('utf8'),
-              via: proxyUrl
-            });
-          });
-        }
-      );
-      req.on('timeout', () => {
-        req.destroy();
-        finish({ ok: false, statusCode: 0, error: 'TIMEOUT', via: proxyUrl });
-      });
-      req.on('error', (err) => {
-        finish({ ok: false, statusCode: 0, error: err.code || err.message, via: proxyUrl });
-      });
-      req.end();
+      runHttpsOverSocket(socket, trimmedProxy);
     });
 
     connectReq.on('timeout', () => {
       connectReq.destroy();
-      finish({ ok: false, statusCode: 0, error: 'PROXY_TIMEOUT', via: proxyUrl });
+      finish({ ok: false, statusCode: 0, error: 'PROXY_TIMEOUT', via: trimmedProxy });
     });
     connectReq.on('error', (err) => {
-      finish({ ok: false, statusCode: 0, error: err.code || err.message, via: proxyUrl });
+      finish({ ok: false, statusCode: 0, error: err.code || err.message, via: trimmedProxy });
     });
     connectReq.end();
   });
 }
 
-export async function probeAiEndpoints(platforms = ['claude', 'openai', 'gemini'], proxyUrl = '') {
+export async function probeAiEndpoints(platforms = ['claude', 'openai', 'gemini'], proxyUrl = '', options = {}) {
   const list = platforms.flatMap((p) => PLATFORM_ENDPOINTS[p] || []);
   const results = await Promise.all(
     list.map(async (ep) => {
-      const r = await httpsRequestViaOptionalProxy(`https://${ep.host}${ep.path}`, proxyUrl, 5000, 'HEAD');
+      const r = await httpsRequestViaOptionalProxy(`https://${ep.host}${ep.path}`, proxyUrl, 5000, 'HEAD', options);
       const reachable = r.ok && r.statusCode > 0;
       const cfRay = r.headers?.['cf-ray'] || '';
       const cfChallenge = r.statusCode === 403 && Boolean(cfRay) && ep.id.endsWith('-web');
-      const hardBlocked = r.statusCode === 403 && !cfRay && ep.id.endsWith('-web');
+      const hardBlocked = r.statusCode === 403 && (!cfRay || !ep.id.endsWith('-web'));
+      const directBlocked = r.error === 'DIRECT_BLOCKED_NO_PROXY';
       return {
         ...ep,
         reachable,
@@ -755,17 +670,77 @@ export async function probeAiEndpoints(platforms = ['claude', 'openai', 'gemini'
         via: r.via,
         error: r.error || '',
         status: !reachable ? 'risk' : hardBlocked ? 'warn' : 'ok',
-        note: !reachable
-          ? `不可达 (${r.error || '连接失败'})`
-          : cfChallenge
-            ? `边缘可达 (HTTP 403 Cloudflare 无头防护，浏览器可正常访问 · ${r.latencyMs}ms)`
-            : hardBlocked
-              ? `已连通但返回 HTTP 403（可能触发地区限制）`
-              : `可达 (HTTP ${r.statusCode}, ${r.latencyMs}ms)`
+        note: directBlocked
+          ? '已阻止裸连探测（未检出 TUN 或代理，禁止静默直连）'
+          : !reachable
+            ? `不可达 (${r.error || '连接失败'})`
+            : cfChallenge
+              ? `边缘可达 (HTTP 403 Cloudflare 无头防护，浏览器可正常访问 · ${r.latencyMs}ms)`
+              : hardBlocked
+                ? `已连通但返回 HTTP 403（可能触发地区或访问限制 · ${r.latencyMs}ms）`
+                : `可达 (HTTP ${r.statusCode}, ${r.latencyMs}ms)`
       };
     })
   );
   return results;
+}
+
+export async function detectWindowsFirewallProfiles() {
+  if (process.platform !== 'win32') {
+    return {
+      checked: false,
+      allEnabled: true,
+      anyDisabled: false,
+      profiles: { domain: null, private: null, public: null },
+      summary: '非 Windows 平台'
+    };
+  }
+
+  const res = await safeExec('netsh.exe', ['advfirewall', 'show', 'allprofiles', 'state'], 3500);
+  if (!res.ok || !res.stdout) {
+    return {
+      checked: false,
+      allEnabled: false,
+      anyDisabled: false,
+      profiles: { domain: null, private: null, public: null },
+      summary: '无法读取 Windows 防火墙状态'
+    };
+  }
+
+  const profiles = { domain: null, private: null, public: null };
+  let currentKey = null;
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (/Domain Profile|域配置文件/i.test(line)) currentKey = 'domain';
+    else if (/Private Profile|专用配置文件/i.test(line)) currentKey = 'private';
+    else if (/Public Profile|公用配置文件/i.test(line)) currentKey = 'public';
+    else if (currentKey && /^(State|状态)\s+/i.test(line)) {
+      if (/\bON\b|启用/i.test(line)) profiles[currentKey] = true;
+      else if (/\bOFF\b|关闭/i.test(line)) profiles[currentKey] = false;
+    }
+  }
+
+  const knownValues = Object.values(profiles).filter((v) => v !== null);
+  const checked = knownValues.length > 0;
+  const disabledNames = [];
+  if (profiles.domain === false) disabledNames.push('域(Domain)');
+  if (profiles.private === false) disabledNames.push('专用(Private)');
+  if (profiles.public === false) disabledNames.push('公用(Public)');
+
+  const anyDisabled = disabledNames.length > 0;
+  const allEnabled = checked && !anyDisabled;
+
+  return {
+    checked,
+    allEnabled,
+    anyDisabled,
+    profiles,
+    summary: !checked
+      ? '未能解析 Windows 防火墙配置状态'
+      : anyDisabled
+        ? `警告：Windows 防火墙以下配置文件已关闭（${disabledNames.join('、')}），防火墙阻断规则将失效！`
+        : 'Windows Defender 防火墙（域/专用/公用）均已启用'
+  };
 }
 
 export async function getSystemEnvironment() {
@@ -773,7 +748,16 @@ export async function getSystemEnvironment() {
   let systemLocale = '';
   let uiLocale = '';
   let homeLocation = '';
+  let homeGeoId = null;
+  let locationConsent = '';
   let isAdmin = false;
+  let firewallProfiles = {
+    checked: false,
+    allEnabled: true,
+    anyDisabled: false,
+    profiles: { domain: null, private: null, public: null },
+    summary: ''
+  };
 
   if (process.platform === 'win32') {
     const psLocaleScript = `
@@ -781,26 +765,37 @@ export async function getSystemEnvironment() {
       $c = [System.Globalization.CultureInfo]::CurrentCulture.Name
       $u = [System.Globalization.CultureInfo]::CurrentUICulture.Name
       $loc = ''
-      try { $loc = (Get-WinHomeLocation -ErrorAction SilentlyContinue).HomeLocation } catch {}
-      @{ culture = $c; uiCulture = $u; homeLocation = $loc } | ConvertTo-Json -Compress
+      $geo = $null
+      try { $hl = Get-WinHomeLocation -ErrorAction SilentlyContinue; $loc = $hl.HomeLocation; $geo = $hl.GeoId } catch {}
+      $consent = ''
+      try { $consent = (Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location' -Name Value -ErrorAction SilentlyContinue).Value } catch {}
+      $isAdmin = $false
+      try { $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch {}
+      @{ culture = $c; uiCulture = $u; homeLocation = $loc; geoId = $geo; locationConsent = $consent; isAdmin = $isAdmin } | ConvertTo-Json -Compress
     `;
-    const [tz, locRes, adminCheck] = await Promise.all([
+    const [tz, locRes, adminCheck, fwProfiles] = await Promise.all([
       safeExec('tzutil.exe', ['/g'], 3000),
-      safeExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psLocaleScript], 4000),
-      safeExec('net.exe', ['session'], 2500)
+      safeExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psLocaleScript], 6000),
+      safeExec('net.exe', ['session'], 2500),
+      detectWindowsFirewallProfiles()
     ]);
     windowsTimezone = tz.ok ? tz.stdout : '';
+    let psIsAdmin = false;
     if (locRes.ok && locRes.stdout) {
       try {
         const parsed = JSON.parse(locRes.stdout);
         systemLocale = parsed.culture || '';
         uiLocale = parsed.uiCulture || '';
         homeLocation = parsed.homeLocation || '';
+        homeGeoId = typeof parsed.geoId === 'number' ? parsed.geoId : null;
+        locationConsent = parsed.locationConsent || '';
+        psIsAdmin = Boolean(parsed.isAdmin);
       } catch {
         systemLocale = locRes.stdout;
       }
     }
-    isAdmin = adminCheck.ok;
+    isAdmin = psIsAdmin || adminCheck.ok;
+    firewallProfiles = fwProfiles;
   }
 
   return {
@@ -813,8 +808,11 @@ export async function getSystemEnvironment() {
     systemLocale,
     uiLocale,
     homeLocation,
+    homeGeoId,
+    locationConsent,
     ianaTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    isAdmin
+    isAdmin,
+    firewallProfiles
   };
 }
 
@@ -948,7 +946,7 @@ export async function inspectTerminalEnvironment(tunReady = false, systemProxyUr
   };
 }
 
-export async function runActiveNegativeProbes(platforms, expectedExitIp = '') {
+export async function runActiveNegativeProbes(platforms, expectedExitIp = '', options = {}) {
   const [proxy, tun] = await Promise.all([detectWindowsProxy(), detectTunAdapters()]);
   const tunNameSet = new Set(tun.adapters.map((a) => a.name));
   const physicalIfaces = getPhysicalIpv4Interfaces(tunNameSet);
@@ -962,7 +960,8 @@ export async function runActiveNegativeProbes(platforms, expectedExitIp = '') {
   ]);
 
   const effectiveProxyForRequests = tun.tunReady ? '' : proxy.effectiveProxyUrl;
-  const endpoints = await probeAiEndpoints(platforms, effectiveProxyForRequests);
+  const allowDirect = tun.tunReady || !options.noDirectFallback;
+  const endpoints = await probeAiEndpoints(platforms, effectiveProxyForRequests, { allowDirect });
 
   return {
     probedAt: new Date().toISOString(),

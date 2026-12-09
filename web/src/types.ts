@@ -62,6 +62,8 @@ export interface ExitInfo {
   region: string;
   city: string;
   timezone: string;
+  latitude?: number | null;
+  longitude?: number | null;
   asn: string;
   org: string;
   restricted: boolean;
@@ -69,6 +71,7 @@ export interface ExitInfo {
   splitDetected?: boolean;
   viewpoints?: ExitViewpoint[];
   suggestedWindowsTz: string;
+  suggestedGeoId?: number;
   source: string;
   via: string;
   latencyMs: number;
@@ -139,6 +142,144 @@ export interface ActiveProbes {
   }>;
 }
 
+export interface FirewallProfilesStatus {
+  checked: boolean;
+  allEnabled: boolean;
+  anyDisabled: boolean;
+  profiles: { domain: boolean | null; private: boolean | null; public: boolean | null };
+  summary: string;
+}
+
+export interface GuardRuntimeStatus {
+  phase: 'ok' | 'unverified' | 'debouncing' | 'tripped' | 'recovering';
+  consecutiveViolations: number;
+  consecutiveCompliant: number;
+  lastReason: string;
+  lastCheckedAt: string | null;
+  trippedAt: string | null;
+  trippedReason: string;
+  recoveredAt: string | null;
+}
+
+export interface JournalSummary {
+  path: string;
+  cleanShutdown: boolean;
+  sessionPid: number;
+  updatedAt: string;
+  pendingCount: number;
+  entries: Array<{ id: string; kind: string; createdAt: string; meta: Record<string, unknown> }>;
+}
+
+export interface CrashRecoveryNotice {
+  at: string;
+  previousPid: number;
+  pendingKinds: string[];
+  actions: string[];
+  ok: boolean;
+}
+
+export interface AiDesktopApp {
+  id: string;
+  platform: PlatformId | 'other';
+  name: string;
+  executablePath: string;
+}
+
+export interface ManagedAppProcess {
+  pid: number;
+  ppid: number;
+  name: string;
+  executablePath: string;
+  commandPreview: string;
+  hasWindow: boolean;
+  isOrphan: boolean;
+  orphanReason: string;
+}
+
+export interface ManagedAppItem {
+  id: string;
+  name: string;
+  kind: 'desktop' | 'cli';
+  platform: PlatformId | 'other';
+  brand: string;
+  description: string;
+  installed: boolean;
+  executablePath: string;
+  companionExes?: string[];
+  firewallTargets?: string[];
+  installSource: string;
+  configDir: string;
+  configDirExists: boolean;
+  firewallSupported: boolean;
+  runningCount: number;
+  orphanCount: number;
+  firewallRuleCount: number;
+  firewallRules: string[];
+  manualBlocked: boolean;
+  killSwitchBlocked: boolean;
+  physicalAntiDirectActive: boolean;
+  defenseStatus: 'isolated' | 'anti_direct' | 'allowed';
+  processes: ManagedAppProcess[];
+}
+
+export interface ManagedAppsSnapshot {
+  scannedAt: string;
+  summary: {
+    totalApps: number;
+    installedCount: number;
+    desktopInstalledCount: number;
+    cliInstalledCount: number;
+    runningAppsCount: number;
+    totalRunningProcesses: number;
+    totalOrphanProcesses: number;
+    totalIsolatedRules: number;
+  };
+  apps: ManagedAppItem[];
+}
+
+export interface PlatformPolicy {
+  enabled: boolean;
+  allowedCountries: string[];
+  allowedIps: string[];
+}
+
+export interface PlatformEvalResult {
+  platform: PlatformId;
+  status: 'ok' | 'violated';
+  severity: 'none' | 'drift' | 'restricted';
+  actualCountry: string;
+  actualIp: string;
+  reason: string;
+}
+
+export interface WebhookPublicConfig {
+  enabled: boolean;
+  provider: 'feishu' | 'dingtalk' | 'telegram' | 'generic';
+  hasUrl: boolean;
+  urlPreview: string;
+  hasSecret: boolean;
+  encryptionMode: string;
+  chatId: string;
+  queueLength: number;
+  lastDeliveredAt: string | null;
+  lastError: string;
+}
+
+export interface AutoStartStatus {
+  supported: boolean;
+  enabled: boolean;
+  taskName: string;
+  command: string;
+  expectedCommand?: string;
+  pathMismatch?: boolean;
+}
+
+export interface GeoLocationOption {
+  countryCode: string;
+  geoId: number;
+  label: string;
+}
+
 export interface SystemEnv {
   platform: string;
   osRelease: string;
@@ -149,8 +290,11 @@ export interface SystemEnv {
   systemLocale: string;
   uiLocale?: string;
   homeLocation?: string;
+  homeGeoId?: number | null;
+  locationConsent?: string;
   ianaTimezone: string;
   isAdmin: boolean;
+  firewallProfiles?: FirewallProfilesStatus;
 }
 
 export interface AppSettings {
@@ -158,12 +302,20 @@ export interface AppSettings {
   monitorEnabled: boolean;
   monitorIntervalSec: number;
   autoSessionGuard?: boolean;
+  persistAntiDirectOnExit?: boolean;
   keepLockOnExit: boolean;
   driftHardCut: boolean;
+  failClosedRestricted?: boolean;
+  driftDebounceCount?: number;
+  autoRecoverOnCompliant?: boolean;
+  noDirectFallback?: boolean;
+  desktopNotifications?: boolean;
   firewallQuic: boolean;
   firewallIpv6: boolean;
   firewallUdpLeak: boolean;
   firewallPhysicalAntiDirect?: boolean;
+  firewallPerAppBlock?: boolean;
+  killGuiAppsOnTrip?: boolean;
   proxyGroupName: string;
   maskSensitiveInReport: boolean;
   anchor: {
@@ -174,6 +326,7 @@ export interface AppSettings {
     ip: string;
     lockedAt: string | null;
   };
+  platformPolicies?: Record<PlatformId, PlatformPolicy>;
 }
 
 export interface PersistedState {
@@ -185,6 +338,10 @@ export interface PersistedState {
     firewallRules: string[];
     originalTimezone: string | null;
     appliedTimezone: string | null;
+    originalGeoId?: number | null;
+    appliedGeoId?: number | null;
+    originalLocationConsent?: string | null;
+    locationConsentDenied?: boolean;
     managedBrowserPid: number | null;
     lastBackupId: string | null;
   };

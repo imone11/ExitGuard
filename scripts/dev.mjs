@@ -7,6 +7,7 @@ const rootDir = path.resolve(__dirname, '..');
 
 const server = spawn(process.execPath, ['server/index.mjs'], {
   cwd: rootDir,
+  env: { ...process.env, EXITGUARD_ALLOW_VITE_DEV: '1' },
   stdio: 'inherit'
 });
 

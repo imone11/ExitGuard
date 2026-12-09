@@ -69,7 +69,10 @@ async function probeBrowserWebRtc(): Promise<{ status: 'ok' | 'warn' | 'risk'; v
       try { pc?.close(); } catch {}
 
       const publicIps = [...ips].filter(
-        (ip) => !/^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|fe80:|::1)/.test(ip)
+        (ip) =>
+          !/^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|198\.1[89]\.|fe80:|fc|fd|::1$)/i.test(
+            ip
+          )
       );
       if (publicIps.length > 0) {
         resolve({
@@ -109,8 +112,15 @@ async function probeBrowserWebRtc(): Promise<{ status: 'ok' | 'warn' | 'risk'; v
           return;
         }
         const cand = ev.candidate.candidate || '';
-        const ipMatch = cand.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
-        if (ipMatch) ips.add(ipMatch[1]);
+        const parts = cand.trim().split(/\s+/);
+        // SDP candidate format: candidate:<foundation> <component> <protocol> <priority> <ip> <port> typ <type> ...
+        const candIp = parts.length >= 6 ? parts[4] : '';
+        if (candIp && !candIp.endsWith('.local') && (/^\d{1,3}(\.\d{1,3}){3}$/.test(candIp) || candIp.includes(':'))) {
+          ips.add(candIp);
+        } else {
+          const ipMatch = cand.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+          if (ipMatch) ips.add(ipMatch[1]);
+        }
         const mdnsMatch = cand.match(/([a-f0-9-]+\.local)/i);
         if (mdnsMatch) mdns.add(mdnsMatch[1]);
       };

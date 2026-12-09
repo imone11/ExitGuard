@@ -5,30 +5,61 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { ROOT_DIR, appendEvent, listBackups, loadState, pruneWindowEvents, recordWindowEvent, saveState } from './state.mjs';
-import { detectTunAdapters, detectWindowsProxy, getSystemEnvironment, hasActiveTunInterfaceFast, runActiveNegativeProbes } from './probes.mjs';
-import { evaluateDrift, fetchExitIpInfo, fetchFastExitTrace } from './exitMonitor.mjs';
+import {
+  detectTunAdapters,
+  detectWindowsProxy,
+  getPhysicalIpv4Interfaces,
+  getPhysicalIpv6Interfaces,
+  getSystemEnvironment,
+  hasActiveTunInterfaceFast,
+  runActiveNegativeProbes
+} from './probes.mjs';
+import { evaluateDrift, fetchExitIpInfo, fetchFastExitTrace, maskIp } from './exitMonitor.mjs';
 import { generateClashRules } from './clashRules.mjs';
+import { createGuardEngineState, stepGuardEngine } from './guardEngine.mjs';
+import { getJournalSummary, markCleanShutdown, markSessionStarted } from './journal.mjs';
+import { flushWebhookRetryQueue, getWebhookPublicConfig, saveWebhookConfig, sendWebhookAlert } from './webhookNotifier.mjs';
 import {
   applyFirewallGuard,
   applyHostsLock,
+  applyPerAppPhysicalAntiDirectGuard,
+  applyPhysicalAntiDirectGuard,
+  applyWindowsLocationAlignment,
   applyWindowsTimezone,
   discoverInstalledBrowsers,
+  emergencyRestoreAll,
+  enableWindowsFirewallProfiles,
+  getAutoStartStatus,
+  getCommonGeoLocations,
   getCommonWindowsTimezones,
   getHostsLockStatus,
   launchManagedBrowser,
   listActiveFirewallRules,
+  prewarmDomainIpCache,
   removeFirewallGuard,
   removeHostsLock,
   restoreFromBackupId,
-  restoreWindowsTimezone
+  restoreWindowsLocationAlignment,
+  restoreWindowsTimezone,
+  setAutoStartTask,
+  terminateManagedAiGuiApps
 } from './protection.mjs';
 import { buildHealthReport, buildMarkdownPostmortem, inspectLocalAiClients } from './healthAudit.mjs';
+import { cleanupManagedProcesses, discoverManagedApps, getManagedAppsSnapshot, setManagedAppIsolation } from './managedApps.mjs';
 import { sanitizeBufferByName } from './metadataSanitizer.mjs';
 
 const PORT = Number(process.env.ENVGUARD_PORT || 3880);
 const HOST = '127.0.0.1';
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
+const APP_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')).version || '2.2.2';
+  } catch {
+    return '2.2.2';
+  }
+})();
+let boundPort = PORT;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -41,22 +72,86 @@ const MIME_TYPES = {
 };
 
 let state = loadState();
+let guardState = createGuardEngineState();
+let crashRecoveryNotice = null;
 let lastProbes = null;
 let lastClients = null;
+let lastManagedApps = null;
 let lastSystemEnv = null;
 let lastFirewallRules = [];
 let lastRealBrowserAudit = null;
+let lastPlatformResults = {};
 let monitorTimer = null;
 let tunWatchdogTimer = null;
+let webhookRetryTimer = null;
 let lastFastTunUp = null;
+let lastPhysicalIpSig = null;
+let lastManagedTargetsSig = null;
+let lastMsixSyncAt = 0;
+let physicalRefreshInFlight = false;
 let heartbeatInFlight = false;
+let startupGuardPromise = null;
+let desktopCallbacks = {
+  onAlert: null,
+  onStatusChange: null
+};
 
-function isAllowedOrigin(req) {
-  const origin = req.headers.origin;
+function emitAlert(level, eventType, title, body = '') {
+  if (state.settings.desktopNotifications && typeof desktopCallbacks.onAlert === 'function') {
+    try {
+      desktopCallbacks.onAlert({ level, eventType, title, body });
+    } catch {
+      // ignore desktop callback error
+    }
+  }
+  // Fire remote Webhook notification asynchronously (respects webhook.json enabled flag & auto-redacts IP/hostname)
+  sendWebhookAlert({ level, eventType, title, body }, { enqueueOnFail: true }).catch(() => {});
+}
+
+function getStatusSnapshot() {
+  const hostsLocked = getHostsLockStatus().locked;
+  const tunUp = lastFastTunUp !== null ? lastFastTunUp : hasActiveTunInterfaceFast().up;
+  return {
+    phase: hostsLocked && guardState.phase === 'ok' ? 'tripped' : guardState.phase,
+    hostsLocked,
+    tunUp,
+    exitCountry: state.lastExit?.ok ? state.lastExit.countryCode : '',
+    exitIpMasked: state.lastExit?.ok ? maskIp(state.lastExit.ip) : '',
+    activeRulesCount: lastFirewallRules.length,
+    lastReason: guardState.lastReason || '',
+    protectionActive: Boolean(state.protection.active),
+    persistAntiDirectOnExit: Boolean(state.settings.persistAntiDirectOnExit && state.settings.firewallPhysicalAntiDirect)
+  };
+}
+
+function emitStatusChange() {
+  if (typeof desktopCallbacks.onStatusChange === 'function') {
+    try {
+      desktopCallbacks.onStatusChange(getStatusSnapshot());
+    } catch {
+      // ignore desktop callback error
+    }
+  }
+}
+
+export function isAllowedLocalHost(hostHeader = '') {
+  if (!hostHeader) return true;
+  const hostOnly = String(hostHeader).trim().replace(/^\[|\]$/g, '').split(':')[0].toLowerCase();
+  return hostOnly === '127.0.0.1' || hostOnly === 'localhost';
+}
+
+export function isAllowedOrigin(req, expectedPort = boundPort, allowViteDev = process.env.EXITGUARD_ALLOW_VITE_DEV === '1') {
+  if (!isAllowedLocalHost(req.headers?.host || '')) return false;
+  const origin = req.headers?.origin;
   if (!origin) return true;
   try {
     const u = new URL(origin);
-    return u.hostname === '127.0.0.1' || u.hostname === 'localhost';
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return false;
+    const originPort = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+    if (originPort === Number(expectedPort)) return true;
+    if (allowViteDev && originPort === 5173) return true;
+    return false;
   } catch {
     return false;
   }
@@ -98,31 +193,91 @@ function readJsonBody(req, limitBytes = 20 * 1024 * 1024) {
 async function runExitCheckAndEvaluate(triggerSource = 'manual') {
   const [proxy, tun] = await Promise.all([detectWindowsProxy(), detectTunAdapters()]);
   const proxyForExit = tun.tunReady ? '' : proxy.effectiveProxyUrl;
-  const exitInfo = await fetchExitIpInfo(proxyForExit);
+  const allowDirect = tun.tunReady || !state.settings.noDirectFallback;
+  const currentlyLocked = getHostsLockStatus().locked;
+  const exitInfo = await fetchExitIpInfo(proxyForExit, {
+    allowDirect,
+    skipAiViewpoints: currentlyLocked
+  });
 
   const prevTunReady = lastProbes?.tun?.tunReady;
   if (prevTunReady === true && tun.tunReady === false) {
     recordWindowEvent(state, 'tunDropEvents');
     appendEvent(state, 'risk', 'network', '检测到 TUN 虚拟网卡掉线', '虚拟网卡默认路由已失效，请检查代理客户端');
+    emitAlert('risk', 'tun_drop', 'ExitGuard：检测到 TUN 虚拟网卡掉线', '代理虚拟网卡已失效，请检查代理客户端状态。');
   }
 
-  const drift = evaluateDrift(exitInfo, state.settings.anchor);
-  if (drift.drifted) {
+  const drift = evaluateDrift(exitInfo, state.settings.anchor, {
+    failClosedRestricted: state.settings.failClosedRestricted !== false,
+    checkViewpoints: !currentlyLocked,
+    platformPolicies: state.settings.platformPolicies,
+    activePlatforms: state.settings.platforms
+  });
+  lastPlatformResults = drift.platformResults || {};
+
+  const step = stepGuardEngine(guardState, {
+    drift,
+    isLocked: currentlyLocked,
+    tunHealthy: tun.tunReady || Boolean(proxy.effectiveProxyUrl),
+    settings: state.settings
+  });
+  guardState = step.state;
+
+  if (step.action === 'debounce_warn') {
+    appendEvent(state, 'warn', 'drift', '出口异常进入防抖观察期（暂未熔断）', step.reason);
+  } else if (step.action === 'alert') {
     recordWindowEvent(state, 'driftEvents');
-    appendEvent(state, 'risk', 'drift', '触发出口漂移告警', drift.reason);
-    if (state.settings.driftHardCut) {
-      const lockRes = await applyHostsLock(state.settings.platforms, state, { skipIfAlreadyLocked: true });
-      if (!lockRes.alreadyLocked) {
-        appendEvent(
-          state,
-          lockRes.ok ? 'warn' : 'risk',
-          'drift',
-          lockRes.ok ? '漂移硬熔断已自动合闸（含防火墙秒断旧连接）' : '漂移硬熔断合闸失败（需管理员权限）',
-          lockRes.ok
-            ? `已锁定目标 AI 域名 hosts${lockRes.killSwitchApplied ? ' 并同步通过防火墙掐断已有长连接' : ''}`
-            : lockRes.error
-        );
-      }
+    appendEvent(state, 'risk', 'drift', '触发出口漂移/受限告警', step.reason);
+    emitAlert('warn', 'drift_alert', 'ExitGuard：出口漂移/受限告警', `${step.reason}（未启用自动硬熔断，请检查节点）`);
+  } else if (step.action === 'trip') {
+    recordWindowEvent(state, 'driftEvents');
+    appendEvent(state, 'risk', 'drift', '触发出口漂移/受限告警', step.reason);
+    // Surgical isolation: lock only the violated platform(s) when per-platform policy pinpointed them
+    const targetPlatforms =
+      Array.isArray(drift.violatedPlatforms) && drift.violatedPlatforms.length > 0
+        ? drift.violatedPlatforms
+        : state.settings.platforms;
+    const lockRes = await applyHostsLock(targetPlatforms, state, {
+      skipIfAlreadyLocked: true,
+      proxyUrl: proxyForExit,
+      allowDirect
+    });
+    let guiKilledCount = 0;
+    if (state.settings.killGuiAppsOnTrip) {
+      const killRes = await terminateManagedAiGuiApps(targetPlatforms, state);
+      guiKilledCount = killRes.killed?.length || 0;
+    }
+    if (!lockRes.alreadyLocked) {
+      appendEvent(
+        state,
+        lockRes.ok ? 'warn' : 'risk',
+        'drift',
+        lockRes.ok ? '硬熔断已自动合闸（防火墙秒断旧连接 + Per-App + hosts）' : '硬熔断合闸失败（需管理员权限）',
+        lockRes.ok
+          ? `${step.reason}；已锁定目标平台 [${targetPlatforms.join(',')}]${lockRes.killSwitchApplied ? ' 并掐断旧连接' : ''}${lockRes.perAppBlockedCount ? `，隔离 ${lockRes.perAppBlockedCount} 个桌面应用` : ''}${guiKilledCount ? `，已终止 ${guiKilledCount} 个受管 GUI 进程` : ''}`
+          : lockRes.error
+      );
+      emitAlert(
+        'risk',
+        'trip',
+        lockRes.ok ? 'ExitGuard：已自动触发硬熔断隔离' : 'ExitGuard：熔断合闸失败（需管理员权限）',
+        lockRes.ok
+          ? `${step.reason}。已隔离目标 [${targetPlatforms.join(',')}]${guiKilledCount ? ` 并终止 ${guiKilledCount} 个受管 GUI 进程` : ''}，切回合规节点后可自动或一键解除。`
+          : `${step.reason}，但缺少管理员权限无法写入防火墙/hosts。`
+      );
+    }
+    lastFirewallRules = await listActiveFirewallRules();
+  } else if (step.action === 'auto_recover') {
+    const unlockRes = await removeHostsLock(state);
+    if (unlockRes.ok) {
+      appendEvent(state, 'ok', 'drift', '回归合规自动解锁成功', step.reason);
+      emitAlert(
+        'ok',
+        'auto_recover',
+        'ExitGuard：出口已回归合规并自动恢复网络',
+        `当前出口 ${exitInfo.countryCode || '--'} (${maskIp(exitInfo.ip)}) 已连续稳定通过校验，隔离已自动解除。`
+      );
+      lastFirewallRules = await listActiveFirewallRules();
     }
   }
 
@@ -141,7 +296,8 @@ async function runExitCheckAndEvaluate(triggerSource = 'manual') {
     if (state.exitHistory.length > 120) state.exitHistory = state.exitHistory.slice(-120);
   }
   saveState(state);
-  return { exitInfo, drift, tun, proxy };
+  emitStatusChange();
+  return { exitInfo, drift, guardStatus: guardState, tun, proxy };
 }
 
 async function runFullScan(platformsOverride) {
@@ -149,22 +305,37 @@ async function runFullScan(platformsOverride) {
   const { exitInfo, drift } = await runExitCheckAndEvaluate('full-scan');
   const [systemEnv, activeProbes, localClients, firewallRules] = await Promise.all([
     getSystemEnvironment(),
-    runActiveNegativeProbes(platforms, exitInfo.ok ? exitInfo.ip : ''),
+    runActiveNegativeProbes(platforms, exitInfo.ok ? exitInfo.ip : '', {
+      noDirectFallback: state.settings.noDirectFallback !== false
+    }),
     inspectLocalAiClients(),
     listActiveFirewallRules()
   ]);
+  const managedApps = await getManagedAppsSnapshot(firewallRules, { forceMsix: true });
 
   lastSystemEnv = systemEnv;
   lastProbes = activeProbes;
   lastClients = localClients;
   lastFirewallRules = firewallRules;
+  lastManagedApps = managedApps;
   const hostsLock = getHostsLockStatus();
+  emitStatusChange();
 
   return {
     scannedAt: new Date().toISOString(),
     systemEnv,
     exitInfo,
     drift,
+    guardStatus: guardState,
+    platformResults: lastPlatformResults,
+    journal: getJournalSummary(),
+    crashRecoveryNotice,
+    aiDesktopApps: managedApps.apps
+      .filter((a) => a.kind === 'desktop' && a.installed)
+      .map((a) => ({ id: a.id, platform: a.platform, name: a.name, executablePath: a.executablePath })),
+    managedApps,
+    webhookConfig: getWebhookPublicConfig(),
+    autoStart: await getAutoStartStatus(),
     activeProbes,
     localClients,
     hostsLock,
@@ -186,20 +357,38 @@ async function runFastHeartbeatCheck() {
       const proxy = await detectWindowsProxy();
       proxyForTrace = proxy.effectiveProxyUrl;
     }
-    const trace = await fetchFastExitTrace(proxyForTrace);
-    if (!trace.ok || !trace.ip) return;
-
-    const prevIp = state.lastExit?.ok ? state.lastExit.ip : '';
-    const ipChanged = !prevIp || trace.ip !== prevIp;
-
-    if (ipChanged) {
-      await runExitCheckAndEvaluate('fast-heartbeat-change');
+    const allowDirect = fastTun.up || !state.settings.noDirectFallback;
+    const trace = await fetchFastExitTrace(proxyForTrace, { allowDirect });
+    if (!trace.ok || !trace.ip) {
+      const step = stepGuardEngine(guardState, {
+        drift: { drifted: false, status: 'unverified', severity: 'none', reason: `轻量心跳未响应 (${trace.error || 'TIMEOUT'})，保持现状不误熔断` },
+        isLocked: getHostsLockStatus().locked,
+        tunHealthy: fastTun.up || Boolean(proxyForTrace),
+        settings: state.settings
+      });
+      guardState = step.state;
+      emitStatusChange();
       return;
     }
 
-    // Even if IP didn't change since last check, still enforce anchor if currently drifted
-    const drift = evaluateDrift(state.lastExit, state.settings.anchor);
-    if (drift.drifted && state.settings.driftHardCut && !getHostsLockStatus().locked) {
+    const prevIp = state.lastExit?.ok ? state.lastExit.ip : '';
+    const ipChanged = !prevIp || trace.ip !== prevIp;
+    const lockedNow = getHostsLockStatus().locked;
+    const needsConfirm = guardState.phase === 'debouncing' || guardState.phase === 'recovering' || lockedNow;
+
+    if (ipChanged || needsConfirm) {
+      await runExitCheckAndEvaluate(ipChanged ? 'fast-heartbeat-change' : 'fast-heartbeat-confirm');
+      return;
+    }
+
+    // Even if IP didn't change since last check, still enforce anchor / per-platform policies / fail-closed restricted if currently drifted
+    const drift = evaluateDrift(state.lastExit, state.settings.anchor, {
+      failClosedRestricted: state.settings.failClosedRestricted !== false,
+      checkViewpoints: !lockedNow,
+      platformPolicies: state.settings.platformPolicies,
+      activePlatforms: state.settings.platforms
+    });
+    if (drift.drifted && state.settings.driftHardCut && !lockedNow) {
       await runExitCheckAndEvaluate('fast-heartbeat-anchor');
     }
   } finally {
@@ -218,22 +407,125 @@ async function runTunWatchdogTick() {
     recordWindowEvent(state, 'tunDropEvents');
     appendEvent(state, 'risk', 'network', '2 秒看门狗检测到 TUN 虚拟网卡掉线', '虚拟网卡已消失，请检查代理客户端');
     if (state.settings.driftHardCut) {
-      const lockRes = await applyHostsLock(state.settings.platforms, state, { skipIfAlreadyLocked: true });
+      const lockRes = await applyHostsLock(state.settings.platforms, state, {
+        skipIfAlreadyLocked: true,
+        allowDirect: false
+      });
+      if (state.settings.killGuiAppsOnTrip) {
+        await terminateManagedAiGuiApps(state.settings.platforms, state);
+      }
       if (!lockRes.alreadyLocked) {
+        guardState = {
+          ...guardState,
+          phase: 'tripped',
+          trippedAt: new Date().toISOString(),
+          trippedReason: 'TUN 虚拟网卡掉线触发 2 秒看门狗硬熔断',
+          lastReason: 'TUN 虚拟网卡掉线'
+        };
         appendEvent(
           state,
           lockRes.ok ? 'warn' : 'risk',
           'drift',
           lockRes.ok ? 'TUN 掉线 2 秒内自动合闸硬熔断' : 'TUN 掉线自动合闸失败（需管理员权限）',
-          lockRes.ok ? '已锁定 AI 域名 hosts 并通过防火墙掐断旧连接' : lockRes.error
+          lockRes.ok ? '已锁定 AI 域名 hosts 并通过防火墙/Per-App 掐断旧连接' : lockRes.error
+        );
+        emitAlert(
+          'risk',
+          'tun_drop_trip',
+          lockRes.ok ? 'ExitGuard：TUN 掉线，2 秒内已自动熔断隔离' : 'ExitGuard：TUN 掉线（熔断需管理员权限）',
+          lockRes.ok ? '已自动封锁 AI 域名与受管桌面应用出站，恢复代理后将自动验证并解锁。' : '检测到 TUN 虚拟网卡掉线，请立即检查代理客户端！'
         );
       }
+      lastFirewallRules = await listActiveFirewallRules();
+    } else {
+      emitAlert('warn', 'tun_drop', 'ExitGuard：TUN 虚拟网卡掉线', '2 秒看门狗检测到代理虚拟网卡已消失，请检查代理软件。');
     }
     saveState(state);
+    emitStatusChange();
   } else if (lastFastTunUp === false && fast.up === true) {
     lastFastTunUp = true;
     appendEvent(state, 'ok', 'network', `TUN 虚拟网卡已恢复 (${fast.name})`, `本地地址 ${fast.ipv4}`);
     saveState(state);
+    emitStatusChange();
+    // If locked and auto-recover is enabled, kick off an immediate compliance verification
+    if (getHostsLockStatus().locked && state.settings.autoRecoverOnCompliant !== false) {
+      runExitCheckAndEvaluate('tun-recovered-verify').catch(() => {});
+    }
+  }
+
+  // Refresh physical-NIC anti-direct rules if local Wi-Fi/Ethernet IPv4 or public IPv6 changed (DHCP / SLAAC / sleep resume)
+  const physV4 = getPhysicalIpv4Interfaces().map((i) => i.ip);
+  const physV6 = getPhysicalIpv6Interfaces().map((i) => i.ip);
+  const physSig = [...physV4, ...physV6].sort().join(',');
+  if (lastPhysicalIpSig === null) {
+    lastPhysicalIpSig = physSig;
+  } else if (physSig !== lastPhysicalIpSig) {
+    lastPhysicalIpSig = physSig;
+    if (
+      physSig &&
+      !physicalRefreshInFlight &&
+      state.protection.active &&
+      state.settings.firewallPhysicalAntiDirect &&
+      lastSystemEnv?.isAdmin
+    ) {
+      physicalRefreshInFlight = true;
+      (async () => {
+        try {
+          const antiDirect = await applyPhysicalAntiDirectGuard(state.settings.platforms, {
+            allowDirect: true
+          });
+          if (state.settings.firewallPerAppBlock && (antiDirect.physicalIps.length > 0 || antiDirect.physicalIpv6s.length > 0)) {
+            await applyPerAppPhysicalAntiDirectGuard(state.settings.platforms, antiDirect.physicalIps, antiDirect.physicalIpv6s);
+          }
+          lastFirewallRules = await listActiveFirewallRules();
+          appendEvent(state, 'info', 'protection', '检测到物理网卡 IP 变更，已自动刷新双栈防直连规则', `当前物理网卡: ${physSig}`);
+          saveState(state);
+          emitStatusChange();
+        } finally {
+          physicalRefreshInFlight = false;
+        }
+      })().catch(() => {
+        physicalRefreshInFlight = false;
+      });
+    }
+  }
+
+  // Periodic MSIX / app target path check (every 60s): auto-refresh Per-App rules if Store app updated in background
+  const nowMs = Date.now();
+  if (
+    nowMs - lastMsixSyncAt >= 60_000 &&
+    !physicalRefreshInFlight &&
+    state.protection.active &&
+    state.settings.firewallPhysicalAntiDirect &&
+    state.settings.firewallPerAppBlock &&
+    lastSystemEnv?.isAdmin
+  ) {
+    lastMsixSyncAt = nowMs;
+    (async () => {
+      const catalog = await discoverManagedApps({ forceMsix: true });
+      const sig = catalog
+        .filter((a) => a.firewallSupported)
+        .flatMap((a) => a.firewallTargets || [a.executablePath])
+        .sort()
+        .join('|');
+      if (lastManagedTargetsSig === null) {
+        lastManagedTargetsSig = sig;
+      } else if (sig && sig !== lastManagedTargetsSig) {
+        lastManagedTargetsSig = sig;
+        physicalRefreshInFlight = true;
+        try {
+          const curV4 = [...new Set(getPhysicalIpv4Interfaces().map((i) => i.ip).filter(Boolean))];
+          const curV6 = [...new Set(getPhysicalIpv6Interfaces().map((i) => i.ip).filter(Boolean))];
+          await applyPerAppPhysicalAntiDirectGuard(state.settings.platforms, curV4, curV6);
+          lastFirewallRules = await listActiveFirewallRules();
+          appendEvent(state, 'info', 'protection', '检测到托管应用/商店版路径更新，已自动刷新 Per-App 防火墙规则', '');
+          saveState(state);
+          emitStatusChange();
+        } finally {
+          physicalRefreshInFlight = false;
+        }
+      }
+    })().catch(() => {});
   }
 }
 
@@ -246,6 +538,10 @@ function resetMonitorTimer() {
     clearInterval(tunWatchdogTimer);
     tunWatchdogTimer = null;
   }
+  if (webhookRetryTimer) {
+    clearInterval(webhookRetryTimer);
+    webhookRetryTimer = null;
+  }
 
   // Always run zero-traffic 2-second local TUN watchdog
   lastFastTunUp = hasActiveTunInterfaceFast().up;
@@ -253,6 +549,12 @@ function resetMonitorTimer() {
     runTunWatchdogTick().catch(() => {});
   }, 2000);
   tunWatchdogTimer.unref();
+
+  // Periodic persistent Webhook retry queue flush (every 60s)
+  webhookRetryTimer = setInterval(() => {
+    flushWebhookRetryQueue().catch(() => {});
+  }, 60_000);
+  webhookRetryTimer.unref();
 
   if (!state.settings.monitorEnabled) return;
   const ms = Math.max(5, Number(state.settings.monitorIntervalSec) || 10) * 1000;
@@ -279,8 +581,8 @@ function serveStatic(req, res, pathname) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (!isAllowedOrigin(req)) {
-    sendJson(res, 403, { error: '禁止非本机回环来源访问' });
+  if (!isAllowedOrigin(req) || req.headers['sec-fetch-site'] === 'cross-site') {
+    sendJson(res, 403, { error: '禁止跨站或非授权本地端口访问' });
     return;
   }
 
@@ -315,8 +617,14 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === 'GET' && pathname === '/api/session') {
+      if (startupGuardPromise) {
+        await startupGuardPromise.catch(() => {});
+      }
       const systemEnv = lastSystemEnv || (await getSystemEnvironment());
       lastSystemEnv = systemEnv;
+      if (!lastManagedApps) {
+        lastManagedApps = await getManagedAppsSnapshot(lastFirewallRules);
+      }
       state.driftEvents = pruneWindowEvents(state.driftEvents, 24);
       state.tunDropEvents = pruneWindowEvents(state.tunDropEvents, 24);
       state.driftCount = state.driftEvents.length;
@@ -324,10 +632,21 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         token: SESSION_TOKEN,
-        version: '1.9.1',
+        version: APP_VERSION,
         pid: process.pid,
         systemEnv,
         state,
+        guardStatus: guardState,
+        platformResults: lastPlatformResults,
+        journal: getJournalSummary(),
+        crashRecoveryNotice,
+        aiDesktopApps: lastManagedApps.apps
+          .filter((a) => a.kind === 'desktop' && a.installed)
+          .map((a) => ({ id: a.id, platform: a.platform, name: a.name, executablePath: a.executablePath })),
+        managedApps: lastManagedApps,
+        webhookConfig: getWebhookPublicConfig(),
+        autoStart: await getAutoStartStatus(),
+        geoLocations: getCommonGeoLocations(),
         activeProbes: lastProbes,
         localClients: lastClients,
         firewallRules: lastFirewallRules,
@@ -337,6 +656,49 @@ const server = http.createServer(async (req, res) => {
         timezones: await getCommonWindowsTimezones(),
         backups: listBackups()
       });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/apps/status') {
+      const firewallRules = await listActiveFirewallRules();
+      lastFirewallRules = firewallRules;
+      const managedApps = await getManagedAppsSnapshot(firewallRules, { forceMsix: urlObj.searchParams.get('force') === '1' });
+      lastManagedApps = managedApps;
+      sendJson(res, 200, {
+        ok: true,
+        managedApps,
+        firewallRules,
+        aiDesktopApps: managedApps.apps
+          .filter((a) => a.kind === 'desktop' && a.installed)
+          .map((a) => ({ id: a.id, platform: a.platform, name: a.name, executablePath: a.executablePath }))
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/apps/cleanup') {
+      const body = await readJsonBody(req);
+      const scope = ['orphans', 'app', 'all'].includes(body.scope) ? body.scope : 'orphans';
+      const firewallRules = await listActiveFirewallRules();
+      lastFirewallRules = firewallRules;
+      const result = await cleanupManagedProcesses(
+        { scope, appId: String(body.appId || ''), orphansOnly: Boolean(body.orphansOnly) },
+        firewallRules,
+        state
+      );
+      lastManagedApps = result.snapshot;
+      sendJson(res, 200, { ...result, managedApps: result.snapshot, firewallRules, state });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/apps/isolate') {
+      const body = await readJsonBody(req);
+      const resIso = await setManagedAppIsolation(String(body.appId || ''), Boolean(body.block), state);
+      const firewallRules = await listActiveFirewallRules();
+      lastFirewallRules = firewallRules;
+      const managedApps = await getManagedAppsSnapshot(firewallRules);
+      lastManagedApps = managedApps;
+      emitStatusChange();
+      sendJson(res, 200, { ...resIso, managedApps, firewallRules, journal: getJournalSummary(), state });
       return;
     }
 
@@ -411,16 +773,41 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.monitorEnabled === 'boolean') state.settings.monitorEnabled = body.monitorEnabled;
       if (typeof body.monitorIntervalSec === 'number') state.settings.monitorIntervalSec = Math.min(3600, Math.max(5, Math.round(body.monitorIntervalSec)));
       if (typeof body.autoSessionGuard === 'boolean') state.settings.autoSessionGuard = body.autoSessionGuard;
+      if (typeof body.persistAntiDirectOnExit === 'boolean') state.settings.persistAntiDirectOnExit = body.persistAntiDirectOnExit;
       if (typeof body.keepLockOnExit === 'boolean') state.settings.keepLockOnExit = body.keepLockOnExit;
       if (typeof body.driftHardCut === 'boolean') state.settings.driftHardCut = body.driftHardCut;
+      if (typeof body.failClosedRestricted === 'boolean') state.settings.failClosedRestricted = body.failClosedRestricted;
+      if (typeof body.driftDebounceCount === 'number') state.settings.driftDebounceCount = Math.min(5, Math.max(1, Math.round(body.driftDebounceCount)));
+      if (typeof body.autoRecoverOnCompliant === 'boolean') state.settings.autoRecoverOnCompliant = body.autoRecoverOnCompliant;
+      if (typeof body.noDirectFallback === 'boolean') state.settings.noDirectFallback = body.noDirectFallback;
+      if (typeof body.desktopNotifications === 'boolean') state.settings.desktopNotifications = body.desktopNotifications;
       if (typeof body.firewallQuic === 'boolean') state.settings.firewallQuic = body.firewallQuic;
       if (typeof body.firewallIpv6 === 'boolean') state.settings.firewallIpv6 = body.firewallIpv6;
       if (typeof body.firewallUdpLeak === 'boolean') state.settings.firewallUdpLeak = body.firewallUdpLeak;
       if (typeof body.firewallPhysicalAntiDirect === 'boolean') state.settings.firewallPhysicalAntiDirect = body.firewallPhysicalAntiDirect;
+      if (typeof body.firewallPerAppBlock === 'boolean') state.settings.firewallPerAppBlock = body.firewallPerAppBlock;
+      if (typeof body.killGuiAppsOnTrip === 'boolean') state.settings.killGuiAppsOnTrip = body.killGuiAppsOnTrip;
+      if (body.platformPolicies && typeof body.platformPolicies === 'object') {
+        for (const key of ['claude', 'openai', 'gemini']) {
+          const incoming = body.platformPolicies[key];
+          if (!incoming || typeof incoming !== 'object') continue;
+          const prev = state.settings.platformPolicies?.[key] || { enabled: false, allowedCountries: [], allowedIps: [] };
+          state.settings.platformPolicies[key] = {
+            enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : prev.enabled,
+            allowedCountries: Array.isArray(incoming.allowedCountries)
+              ? [...new Set(incoming.allowedCountries.map((c) => String(c || '').trim().toUpperCase()).filter((c) => /^[A-Z]{2}$/.test(c)))]
+              : prev.allowedCountries,
+            allowedIps: Array.isArray(incoming.allowedIps)
+              ? [...new Set(incoming.allowedIps.map((ip) => String(ip || '').trim()).filter(Boolean))]
+              : prev.allowedIps
+          };
+        }
+      }
       if (typeof body.proxyGroupName === 'string') state.settings.proxyGroupName = body.proxyGroupName.slice(0, 60);
       if (typeof body.maskSensitiveInReport === 'boolean') state.settings.maskSensitiveInReport = body.maskSensitiveInReport;
       saveState(state);
       resetMonitorTimer();
+      emitStatusChange();
       sendJson(res, 200, { ok: true, settings: state.settings });
       return;
     }
@@ -459,9 +846,36 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/protection/hosts-lock') {
       const body = await readJsonBody(req);
       const result = body.enable ? await applyHostsLock(state.settings.platforms, state) : await removeHostsLock(state);
+      if (result.ok && !body.enable) {
+        guardState = createGuardEngineState();
+      }
       const firewallRules = await listActiveFirewallRules();
       lastFirewallRules = firewallRules;
-      sendJson(res, 200, { ...result, hostsLock: getHostsLockStatus(), firewallRules, state, backups: listBackups() });
+      emitStatusChange();
+      sendJson(res, 200, { ...result, hostsLock: getHostsLockStatus(), firewallRules, guardStatus: guardState, journal: getJournalSummary(), state, backups: listBackups() });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/protection/emergency-restore') {
+      const body = await readJsonBody(req);
+      const result = await emergencyRestoreAll(state, { restoreTimezone: body.restoreTimezone !== false, reason: 'manual' });
+      guardState = createGuardEngineState();
+      crashRecoveryNotice = null;
+      const firewallRules = await listActiveFirewallRules();
+      lastFirewallRules = firewallRules;
+      lastSystemEnv = await getSystemEnvironment();
+      emitStatusChange();
+      sendJson(res, 200, { ...result, hostsLock: getHostsLockStatus(), firewallRules, guardStatus: guardState, journal: getJournalSummary(), systemEnv: lastSystemEnv, state });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/protection/enable-firewall-profiles') {
+      const result = await enableWindowsFirewallProfiles();
+      lastSystemEnv = await getSystemEnvironment();
+      if (result.ok) {
+        appendEvent(state, 'ok', 'protection', '已一键启用 Windows Defender 防火墙配置', '域/专用/公用配置文件已全部设为 ON');
+      }
+      sendJson(res, 200, { ...result, systemEnv: lastSystemEnv, state });
       return;
     }
 
@@ -474,13 +888,16 @@ const server = http.createServer(async (req, res) => {
               ipv6: body.ipv6 ?? state.settings.firewallIpv6,
               udpLeak: body.udpLeak ?? state.settings.firewallUdpLeak,
               physicalAntiDirect: body.physicalAntiDirect ?? state.settings.firewallPhysicalAntiDirect,
+              perAppBlock: body.perAppBlock ?? state.settings.firewallPerAppBlock,
               platforms: state.settings.platforms
             },
             state
           )
         : await removeFirewallGuard(state);
       const activeRules = await listActiveFirewallRules();
-      sendJson(res, 200, { ...result, activeRules, state });
+      lastFirewallRules = activeRules;
+      emitStatusChange();
+      sendJson(res, 200, { ...result, activeRules, journal: getJournalSummary(), state });
       return;
     }
 
@@ -488,7 +905,53 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const result = body.restore ? await restoreWindowsTimezone(state) : await applyWindowsTimezone(body.timezoneId, state);
       lastSystemEnv = await getSystemEnvironment();
-      sendJson(res, 200, { ...result, systemEnv: lastSystemEnv, state, backups: listBackups() });
+      sendJson(res, 200, { ...result, systemEnv: lastSystemEnv, journal: getJournalSummary(), state, backups: listBackups() });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/protection/location') {
+      const body = await readJsonBody(req);
+      const result = body.restore
+        ? await restoreWindowsLocationAlignment(state)
+        : await applyWindowsLocationAlignment({ geoId: body.geoId, denyLocationService: body.denyLocationService !== false }, state);
+      lastSystemEnv = await getSystemEnvironment();
+      sendJson(res, 200, { ...result, systemEnv: lastSystemEnv, journal: getJournalSummary(), state, backups: listBackups() });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/protection/autostart') {
+      const body = await readJsonBody(req);
+      const result = await setAutoStartTask(Boolean(body.enable), state);
+      const autoStart = await getAutoStartStatus();
+      sendJson(res, 200, { ...result, autoStart, state });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/webhook/config') {
+      const body = await readJsonBody(req);
+      const webhookConfig = await saveWebhookConfig(body);
+      appendEvent(
+        state,
+        'info',
+        'system',
+        '已更新 Webhook 远程告警配置',
+        `${webhookConfig.provider} · ${webhookConfig.enabled ? '已启用' : '已停用'} (${webhookConfig.encryptionMode})`
+      );
+      sendJson(res, 200, { ok: true, webhookConfig, state });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/webhook/test') {
+      const resTest = await sendWebhookAlert(
+        {
+          level: 'info',
+          eventType: 'test',
+          title: 'ExitGuard 远程告警通道测试',
+          body: `测试消息发送成功 · 当前出口地区 ${state.lastExit?.countryCode || '未知'} (${maskIp(state.lastExit?.ip || '') || '--'})`
+        },
+        { force: true, enqueueOnFail: false }
+      );
+      sendJson(res, 200, { ...resTest, webhookConfig: getWebhookPublicConfig() });
       return;
     }
 
@@ -509,26 +972,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/protection/toggle') {
       const body = await readJsonBody(req);
       const enable = Boolean(body.enable);
-      const details = [];
+      let details = [];
       if (enable) {
-        if (getHostsLockStatus().locked) {
-          const unlock = await removeHostsLock(state);
-          details.push(unlock.ok ? '已解除防误连锁定以放行受保护会话' : `解除锁定失败: ${unlock.error}`);
-        }
-        const fw = await applyFirewallGuard(
-          {
-            quic: state.settings.firewallQuic,
-            ipv6: state.settings.firewallIpv6,
-            udpLeak: state.settings.firewallUdpLeak,
-            physicalAntiDirect: state.settings.firewallPhysicalAntiDirect,
-            platforms: state.settings.platforms
-          },
-          state
-        );
-        details.push(fw.ok ? `防火墙规则已启用 (${fw.applied.length}条)` : `防火墙需管理员权限（已生成预览）`);
-        state.protection.active = true;
-        state.protection.activatedAt = new Date().toISOString();
-        appendEvent(state, 'ok', 'protection', '已启动环境防护会话', details.join('；'));
+        const result = await activateProtectionSession({ source: 'manual' });
+        details = result.details;
       } else {
         await removeFirewallGuard(state);
         if (state.protection.originalTimezone) {
@@ -540,15 +987,17 @@ const server = http.createServer(async (req, res) => {
         }
         state.protection.active = false;
         state.protection.activatedAt = null;
+        lastFirewallRules = await listActiveFirewallRules();
         appendEvent(state, 'info', 'protection', '已关闭环境防护并执行回滚', details.join('；') || '防火墙与临时配置已清理');
+        saveState(state);
+        emitStatusChange();
       }
-      saveState(state);
       sendJson(res, 200, {
         ok: true,
         active: state.protection.active,
         details,
         hostsLock: getHostsLockStatus(),
-        firewallRules: await listActiveFirewallRules(),
+        firewallRules: lastFirewallRules,
         state
       });
       return;
@@ -634,41 +1083,152 @@ function openBrowserUrl(url) {
   }
 }
 
+async function activateProtectionSession({ source = 'manual', sysEnv = null } = {}) {
+  const sys = sysEnv || lastSystemEnv || (await getSystemEnvironment());
+  lastSystemEnv = sys;
+  const details = [];
+
+  if (sys.isAdmin) {
+    if (getHostsLockStatus().locked) {
+      const unlock = await removeHostsLock(state).catch((err) => ({ ok: false, error: err?.message || '解除失败' }));
+      details.push(unlock.ok ? '已解除防误连锁定以放行受保护会话' : `解除锁定失败: ${unlock.error}`);
+    }
+
+    const fw = await applyFirewallGuard(
+      {
+        quic: state.settings.firewallQuic,
+        ipv6: state.settings.firewallIpv6,
+        udpLeak: state.settings.firewallUdpLeak,
+        physicalAntiDirect: state.settings.firewallPhysicalAntiDirect,
+        perAppBlock: state.settings.firewallPerAppBlock,
+        platforms: state.settings.platforms
+      },
+      state
+    );
+    const appliedCount = Array.isArray(fw.applied) ? fw.applied.length : 0;
+    if (fw.ok) {
+      details.push(
+        source === 'startup'
+          ? `已自动启用 ${appliedCount} 条防火墙防漏流与双栈物理防直连规则${state.settings.persistAntiDirectOnExit ? '（退出/重启将保持物理防直连常驻）' : '，退出软件时将自动清除'}`
+          : `防火墙规则已启用 (${appliedCount}条)`
+      );
+    } else if (appliedCount > 0) {
+      details.push(`已启用 ${appliedCount} 条防火墙规则，部分规则写入失败 (${fw.error || '请检查系统防火墙服务'})`);
+    } else {
+      details.push(fw.error || '防火墙规则写入受限（已保留环境防护会话）');
+    }
+
+    lastFirewallRules = await listActiveFirewallRules().catch(() => []);
+    const catalog = await discoverManagedApps().catch(() => []);
+    lastManagedTargetsSig = catalog
+      .filter((a) => a.firewallSupported)
+      .flatMap((a) => a.firewallTargets || [a.executablePath])
+      .sort()
+      .join('|');
+  } else {
+    prewarmDomainIpCache(state.settings.platforms, { allowDirect: !state.settings.noDirectFallback }).catch(() => {});
+    lastFirewallRules = await listActiveFirewallRules().catch(() => []);
+    details.push(
+      source === 'startup'
+        ? '已自动进入环境防护守护会话；以管理员身份运行后将同步写入防火墙防漏流与物理网卡防直连规则'
+        : '防火墙需管理员权限（已生成预览）'
+    );
+  }
+
+  state.protection.active = true;
+  state.protection.activatedAt = new Date().toISOString();
+  saveState(state);
+  appendEvent(
+    state,
+    sys.isAdmin ? 'ok' : 'info',
+    'protection',
+    source === 'startup' ? '打开软件已自动开启环境防护' : '已启动环境防护会话',
+    details.join('；')
+  );
+  emitStatusChange();
+  return { ok: true, isAdmin: sys.isAdmin, details, firewallRules: lastFirewallRules };
+}
+
 async function activateSessionGuardOnStartup() {
-  if (!state.settings.autoSessionGuard) return;
   const sys = await getSystemEnvironment();
   lastSystemEnv = sys;
-  if (!sys.isAdmin) {
-    appendEvent(state, 'info', 'protection', '运行期自动防漏流待管理员授权', '以管理员身份运行本软件后，将自动在运行期间阻断 QUIC 与 STUN UDP，退出时自动清除');
+
+  // WAL Crash-Recovery check: liquidate stale locks/rules from an unclean previous exit
+  const journalStartup = markSessionStarted(process.pid);
+  if (journalStartup.hadUncleanExit) {
+    if (sys.isAdmin) {
+      const recovered = await emergencyRestoreAll(state, { restoreTimezone: false, reason: 'crash-recovery' });
+      crashRecoveryNotice = {
+        at: new Date().toISOString(),
+        previousPid: journalStartup.previousPid,
+        pendingKinds: journalStartup.pendingEntries.map((e) => e.kind),
+        actions: recovered.actions,
+        ok: recovered.ok
+      };
+      emitAlert(
+        'info',
+        'crash_recovery',
+        'ExitGuard：已自动清理上次异常退出的残留隔离',
+        recovered.actions.join('；') || 'WAL 账本清算完成，网络状态已恢复干净。'
+      );
+    } else {
+      crashRecoveryNotice = {
+        at: new Date().toISOString(),
+        previousPid: journalStartup.previousPid,
+        pendingKinds: journalStartup.pendingEntries.map((e) => e.kind),
+        actions: ['检测到上次异常退出可能残留规则，请以管理员身份运行或执行 emergency-restore.bat 清理'],
+        ok: false
+      };
+    }
+    // Re-mark current session active in journal after recovery sweep
+    markSessionStarted(process.pid);
+  }
+
+  if (sys.firewallProfiles?.anyDisabled) {
+    appendEvent(state, 'risk', 'protection', 'Windows 防火墙部分配置文件处于关闭状态', sys.firewallProfiles.summary);
+    emitAlert('warn', 'firewall_disabled', 'ExitGuard：Windows 防火墙未完全开启', sys.firewallProfiles.summary);
+  }
+
+  // Auto-sync scheduled autostart path when running a newer portable EXE as admin
+  if (sys.isAdmin) {
+    getAutoStartStatus()
+      .then((as) => {
+        if (as.enabled && as.pathMismatch) {
+          return setAutoStartTask(true, state);
+        }
+        return null;
+      })
+      .catch(() => {});
+  }
+
+  if (state.settings.autoSessionGuard === false) {
+    prewarmDomainIpCache(state.settings.platforms, { allowDirect: !state.settings.noDirectFallback }).catch(() => {});
+    emitStatusChange();
     return;
   }
-  const fw = await applyFirewallGuard(
-    {
-      quic: state.settings.firewallQuic,
-      ipv6: state.settings.firewallIpv6,
-      udpLeak: state.settings.firewallUdpLeak,
-      physicalAntiDirect: state.settings.firewallPhysicalAntiDirect,
-      platforms: state.settings.platforms
-    },
-    state
-  );
-  if (fw.ok && fw.applied.length > 0) {
-    state.protection.active = true;
-    state.protection.activatedAt = new Date().toISOString();
-    lastFirewallRules = await listActiveFirewallRules();
-    saveState(state);
-    appendEvent(state, 'ok', 'protection', '运行期自动防漏流已激活', `已自动启用 ${fw.applied.length} 条防火墙阻断（${fw.applied.map((a) => a.label).join('；')}），退出软件时将自动清除`);
-  }
+
+  await activateProtectionSession({ source: 'startup', sysEnv: sys });
 }
 
 async function cleanupSessionGuardOnExit() {
-  await removeFirewallGuard(state, true).catch(() => {});
+  const keepPhysicalAntiDirect = Boolean(
+    state.settings.persistAntiDirectOnExit && state.settings.firewallPhysicalAntiDirect
+  );
+  await removeFirewallGuard(state, true, { keepPhysicalAntiDirect }).catch(() => {});
+  if (!state.settings.keepLockOnExit) {
+    const lock = getHostsLockStatus();
+    if (lock.locked) {
+      await removeHostsLock(state).catch(() => {});
+    }
+  }
+  markCleanShutdown();
   state.protection.active = false;
   state.protection.activatedAt = null;
   saveState(state);
 }
 
-export async function startEnvGuardServer({ port = PORT, openBrowser = false } = {}) {
+export async function startEnvGuardServer({ port = PORT, openBrowser = false, onAlert = null, onStatusChange = null } = {}) {
+  desktopCallbacks = { onAlert, onStatusChange };
   return new Promise((resolve, reject) => {
     const onError = (err) => {
       if (err.code === 'EADDRINUSE' && port !== 0) {
@@ -684,18 +1244,46 @@ export async function startEnvGuardServer({ port = PORT, openBrowser = false } =
       server.removeListener('error', onError);
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      boundPort = actualPort;
       const url = `http://${HOST}:${actualPort}`;
       console.log(`[ExitGuard] 本机助手已启动: ${url}`);
-      await activateSessionGuardOnStartup().catch(() => {});
+      startupGuardPromise = activateSessionGuardOnStartup()
+        .catch((err) => {
+          console.error('[ExitGuard] 启动期自动开启环境防护失败:', err);
+          appendEvent(state, 'warn', 'protection', '启动期自动开启环境防护遇到异常', err?.message || String(err));
+        })
+        .finally(() => {
+          startupGuardPromise = null;
+        });
+      await startupGuardPromise;
       resetMonitorTimer();
+      emitStatusChange();
       if (openBrowser) openBrowserUrl(url);
       resolve({
         url,
         port: actualPort,
         server,
+        actions: {
+          getStatus: () => getStatusSnapshot(),
+          checkExitNow: () => runExitCheckAndEvaluate('tray'),
+          emergencyRestore: async () => {
+            const res = await emergencyRestoreAll(state, { restoreTimezone: true, reason: 'tray-restore' });
+            guardState = createGuardEngineState();
+            lastFirewallRules = await listActiveFirewallRules();
+            emitStatusChange();
+            emitAlert(
+              res.ok ? 'ok' : 'warn',
+              'tray_restore',
+              res.ok ? 'ExitGuard：已一键解除熔断并恢复网络' : 'ExitGuard：部分恢复项需要管理员权限',
+              res.actions.join('；') || res.errors.join('；') || '网络已恢复正常。'
+            );
+            return res;
+          }
+        },
         stop: async () => {
           if (monitorTimer) clearInterval(monitorTimer);
           if (tunWatchdogTimer) clearInterval(tunWatchdogTimer);
+          if (webhookRetryTimer) clearInterval(webhookRetryTimer);
           await cleanupSessionGuardOnExit();
           await new Promise((r) => server.close(() => r()));
         }
@@ -716,6 +1304,7 @@ if (isDirectEntry) {
   const handleShutdown = () => {
     if (monitorTimer) clearInterval(monitorTimer);
     if (tunWatchdogTimer) clearInterval(tunWatchdogTimer);
+    if (webhookRetryTimer) clearInterval(webhookRetryTimer);
     cleanupSessionGuardOnExit().finally(() => process.exit(0));
   };
   process.on('SIGINT', handleShutdown);

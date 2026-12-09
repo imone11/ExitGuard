@@ -197,10 +197,14 @@ export function buildHealthReport({ state, systemEnv, activeProbes, exitInfo, lo
 
     categories.network.items.push({
       id: 'firewall-guard',
-      title: 'Windows 防火墙托管规则',
-      status: firewallRules.length > 0 ? 'ok' : 'info',
-      summary: firewallRules.length > 0 ? `已生效 ${firewallRules.length} 条托管规则 (${firewallRules.map((r) => r.label).join('、')})` : '未部署 ExitGuard 托管规则（可选功能）',
-      evidence: JSON.stringify(firewallRules, null, 2)
+      title: 'Windows 防火墙状态与托管规则',
+      status: systemEnv?.firewallProfiles?.anyDisabled ? 'risk' : firewallRules.length > 0 ? 'ok' : 'info',
+      summary: systemEnv?.firewallProfiles?.anyDisabled
+        ? systemEnv.firewallProfiles.summary
+        : firewallRules.length > 0
+          ? `防火墙已开启；生效 ${firewallRules.length} 条托管规则 (${firewallRules.map((r) => r.label).join('、')})`
+          : 'Windows 防火墙已启用；当前未部署 ExitGuard 托管规则（可选功能）',
+      evidence: JSON.stringify({ firewallProfiles: systemEnv?.firewallProfiles || null, rules: firewallRules }, null, 2)
     });
   }
 

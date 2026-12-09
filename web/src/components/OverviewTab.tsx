@@ -7,7 +7,16 @@ import {
   Radar,
   ShieldAlert
 } from 'lucide-react';
-import type { ActiveProbes, BrowserAuditResult, ExitInfo, PersistedState, RealBrowserAuditSnapshot, SystemEnv } from '../types';
+import type {
+  ActiveProbes,
+  BrowserAuditResult,
+  CrashRecoveryNotice,
+  ExitInfo,
+  GuardRuntimeStatus,
+  PersistedState,
+  RealBrowserAuditSnapshot,
+  SystemEnv
+} from '../types';
 
 interface Props {
   browserAudit: BrowserAuditResult | null;
@@ -16,11 +25,15 @@ interface Props {
   exitInfo: ExitInfo | null;
   systemEnv: SystemEnv | null;
   state: PersistedState | null;
+  guardStatus: GuardRuntimeStatus | null;
+  crashRecoveryNotice: CrashRecoveryNotice | null;
   hostsLocked: boolean;
   hideIp: boolean;
   onJumpTab: (tab: string) => void;
   onLaunchBrowser: () => void;
   onRunScan: () => void;
+  onEmergencyRestore: () => Promise<void>;
+  onEnableFirewallProfiles: () => Promise<void>;
   onResetCounters: () => Promise<void>;
   scanning: boolean;
 }
@@ -60,11 +73,15 @@ export const OverviewTab: React.FC<Props> = ({
   exitInfo,
   systemEnv,
   state,
+  guardStatus,
+  crashRecoveryNotice,
   hostsLocked,
   hideIp,
   onJumpTab,
   onLaunchBrowser,
   onRunScan,
+  onEmergencyRestore,
+  onEnableFirewallProfiles,
   onResetCounters,
   scanning
 }) => {
@@ -110,7 +127,7 @@ export const OverviewTab: React.FC<Props> = ({
       status: 'warn',
       title: '系统时区与出口不一致',
       detail: `本机 ${systemEnv.ianaTimezone} ≠ 出口 ${exitInfo.timezone}`,
-      targetTab: 'protection'
+      targetTab: 'system'
     });
   }
   if (activeBrowserView) {
@@ -121,7 +138,7 @@ export const OverviewTab: React.FC<Props> = ({
           status: sig.status,
           title: `浏览器：${sig.label}`,
           detail: sig.reason,
-          targetTab: sig.actionHint === 'timezone' || sig.actionHint === 'browser' ? 'protection' : 'checks'
+          targetTab: sig.actionHint === 'timezone' ? 'system' : sig.actionHint === 'browser' ? 'protection' : 'checks'
         });
       }
     }
@@ -140,6 +157,7 @@ export const OverviewTab: React.FC<Props> = ({
   const termRiskCount = termChecks.filter((s) => s === 'risk').length;
   const termWarnCount = termChecks.filter((s) => s === 'warn').length;
   const termOkCount = termChecks.filter((s) => s === 'ok').length;
+  const termUntestedCount = termChecks.filter((s) => s === 'untested').length;
 
   const firstCardStatus = isElectronHost
     ? !activeProbes
@@ -148,7 +166,9 @@ export const OverviewTab: React.FC<Props> = ({
         ? 'risk'
         : termWarnCount > 0
           ? 'warn'
-          : 'ok'
+          : termUntestedCount > 0
+            ? 'untested'
+            : 'ok'
     : !activeBrowserView
       ? 'untested'
       : riskCount > 0
@@ -157,13 +177,15 @@ export const OverviewTab: React.FC<Props> = ({
           ? 'warn'
           : 'ok';
   const firstCardColor =
-    firstCardStatus === 'risk' ? 'var(--accent-crimson)' : firstCardStatus === 'warn' ? 'var(--accent-amber)' : 'var(--accent-emerald)';
+    firstCardStatus === 'risk'
+      ? 'var(--accent-crimson)'
+      : firstCardStatus === 'warn' || firstCardStatus === 'untested'
+        ? 'var(--accent-amber)'
+        : 'var(--accent-emerald)';
 
-  const negativeAlertCount = activeProbes
-    ? [activeProbes.ipv6.status, activeProbes.udp53.status, activeProbes.stun.status].filter(
-        (s) => s === 'risk' || s === 'warn'
-      ).length
-    : 0;
+  const negativeStatuses = activeProbes ? [activeProbes.ipv6.status, activeProbes.udp53.status, activeProbes.stun.status] : [];
+  const negativeAlertCount = negativeStatuses.filter((s) => s === 'risk' || s === 'warn').length;
+  const negativeUntestedCount = negativeStatuses.filter((s) => s === 'untested').length;
 
   return (
     <div>
@@ -200,14 +222,49 @@ export const OverviewTab: React.FC<Props> = ({
         </div>
       )}
 
+      {systemEnv?.firewallProfiles?.anyDisabled && (
+        <div className="notice-bar risk">
+          <div>
+            <strong>Windows 防火墙未完全开启：</strong>
+            {systemEnv.firewallProfiles.summary}
+          </div>
+          <button className="btn btn-sm btn-danger" onClick={onEnableFirewallProfiles}>
+            一键开启系统防火墙
+          </button>
+        </div>
+      )}
+
+      {crashRecoveryNotice && (
+        <div className={`notice-bar ${crashRecoveryNotice.ok ? '' : 'warn'}`}>
+          <div>
+            <strong>WAL 启动自愈提示：</strong>
+            检测到上次进程异常退出（残留项：{crashRecoveryNotice.pendingKinds.join(', ') || '无'}），{crashRecoveryNotice.actions.join('；')}。
+          </div>
+        </div>
+      )}
+
+      {guardStatus && (guardStatus.phase === 'debouncing' || guardStatus.phase === 'recovering') && (
+        <div className="notice-bar warn">
+          <div>
+            <strong>{guardStatus.phase === 'debouncing' ? '出口异常防抖观察中：' : '出口回归合规确认中：'}</strong>
+            {guardStatus.lastReason || '正在执行二次确认，避免短暂网络抖动误熔断。'}
+          </div>
+        </div>
+      )}
+
       {hostsLocked && (
         <div className="notice-bar warn">
           <div>
-            <strong>防误连 hosts 锁定已合闸：</strong>当前已阻断目标 AI 站点的直连访问，点击顶栏「启动环境防护」或前往「本机防护与修复」解除。
+            <strong>防误连硬熔断已合闸：</strong>当前已阻断目标 AI 站点的出站与受管桌面应用直连，切回合规节点后可等待自动解锁或立即手动恢复。
           </div>
-          <button className="btn btn-sm btn-amber" onClick={() => onJumpTab('protection')}>
-            管理锁定
-          </button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn btn-sm btn-primary" onClick={onEmergencyRestore}>
+              一键解除 & 恢复网络
+            </button>
+            <button className="btn btn-sm btn-amber" onClick={() => onJumpTab('protection')}>
+              管理锁定
+            </button>
+          </div>
         </div>
       )}
 
@@ -236,7 +293,9 @@ export const OverviewTab: React.FC<Props> = ({
                       ? `${termRiskCount} 项高风险`
                       : termWarnCount > 0
                         ? `${termWarnCount} 项关注`
-                        : '全部通过'
+                        : termUntestedCount > 0
+                          ? `${termUntestedCount} 项未完成`
+                          : '全部通过'
                   : !activeBrowserView
                     ? '未检测'
                     : riskCount > 0
@@ -294,8 +353,26 @@ export const OverviewTab: React.FC<Props> = ({
           <div className="kpi-label">
             <span>主动网络漏流探测</span>
             <StatusBadge
-              status={!activeProbes ? 'untested' : negativeAlertCount > 0 ? (activeProbes.ipv6.status === 'risk' || activeProbes.udp53.status === 'risk' || activeProbes.stun.status === 'risk' ? 'risk' : 'warn') : 'ok'}
-              label={!activeProbes ? '未执行' : negativeAlertCount > 0 ? `${negativeAlertCount} 项需关注` : '全部安全'}
+              status={
+                !activeProbes
+                  ? 'untested'
+                  : negativeAlertCount > 0
+                    ? activeProbes.ipv6.status === 'risk' || activeProbes.udp53.status === 'risk' || activeProbes.stun.status === 'risk'
+                      ? 'risk'
+                      : 'warn'
+                    : negativeUntestedCount > 0
+                      ? 'untested'
+                      : 'ok'
+              }
+              label={
+                !activeProbes
+                  ? '未执行'
+                  : negativeAlertCount > 0
+                    ? `${negativeAlertCount} 项需关注`
+                    : negativeUntestedCount > 0
+                      ? `${negativeUntestedCount} 项未完成`
+                      : '全部安全'
+              }
             />
           </div>
           <div className="kpi-value" style={{ fontSize: 20 }}>
@@ -303,7 +380,21 @@ export const OverviewTab: React.FC<Props> = ({
           </div>
           <div className="kpi-sub">
             {activeProbes
-              ? `IPv6:${activeProbes.ipv6.exposed ? '暴露' : '阻断'} · DNS:${activeProbes.udp53.physicalDirectLeaked ? '直连漏流' : activeProbes.udp53.splitDnsCnEgress ? '分流国内' : '安全'} · STUN:${activeProbes.stun.mappedIps.length ? '可反射' : '阻断'}`
+              ? `IPv6:${activeProbes.ipv6.exposed ? '暴露' : '阻断'} · DNS:${
+                  activeProbes.udp53.status === 'untested'
+                    ? '未响应'
+                    : activeProbes.udp53.physicalDirectLeaked
+                      ? '直连漏流'
+                      : activeProbes.udp53.splitDnsCnEgress
+                        ? '分流国内'
+                        : '安全'
+                } · STUN:${
+                  activeProbes.stun.status === 'untested'
+                    ? '未完成'
+                    : activeProbes.stun.mappedIps.length
+                      ? '可反射'
+                      : '阻断'
+                }`
               : '探测 IPv6 / UDP-53 / 默认与物理网卡 STUN'}
           </div>
         </div>
@@ -312,8 +403,8 @@ export const OverviewTab: React.FC<Props> = ({
           <div className="kpi-label">
             <span>近 {counterWindowHours} 小时漂移 / 掉线</span>
             <StatusBadge
-              status={state?.protection.active ? 'ok' : 'info'}
-              label={state?.protection.active ? '防护已开启' : '待机模式'}
+              status={state?.protection.active ? (systemEnv?.isAdmin ? 'ok' : 'warn') : 'info'}
+              label={state?.protection.active ? (systemEnv?.isAdmin ? '防护已开启' : '会话守护中 (待管理员)') : '待机模式'}
             />
           </div>
           <div className="kpi-value" style={{ fontSize: 22 }}>

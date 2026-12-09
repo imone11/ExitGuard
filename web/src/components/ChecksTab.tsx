@@ -1,15 +1,26 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Radar, RefreshCw, Search, ShieldCheck, Wrench } from 'lucide-react';
-import type { ActiveProbes, BrowserAuditResult, BrowserSignal, RealBrowserAuditSnapshot } from '../types';
+import type { ActiveProbes, BrowserAuditResult, BrowserSignal, RealBrowserAuditSnapshot, SystemEnv } from '../types';
 
 interface Props {
   browserAudit: BrowserAuditResult | null;
   realBrowserAudit: RealBrowserAuditSnapshot | null;
   activeProbes: ActiveProbes | null;
+  systemEnv?: SystemEnv | null;
+  firewallRules?: Array<{ key?: string; name: string; label: string }>;
+  hideIp?: boolean;
   onRescanBrowser: () => void;
   onRunFullScan: () => void;
   onJumpProtection: () => void;
   scanning: boolean;
+}
+
+function maskIpsInText(text: string, hide: boolean): string {
+  if (!hide || !text) return text;
+  return text.replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, (full, a, b) => {
+    if (full === '127.0.0.1' || full === '0.0.0.0' || full === '1.1.1.1' || full === '223.5.5.5') return full;
+    return `${a}.${b}.*.*`;
+  });
 }
 
 const FEASIBILITY_TEXT: Record<BrowserSignal['feasibility'], { label: string; cls: string }> = {
@@ -22,6 +33,9 @@ export const ChecksTab: React.FC<Props> = ({
   browserAudit,
   realBrowserAudit,
   activeProbes,
+  systemEnv,
+  firewallRules = [],
+  hideIp = false,
   onRescanBrowser,
   onRunFullScan,
   onJumpProtection,
@@ -32,7 +46,10 @@ export const ChecksTab: React.FC<Props> = ({
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   const isElectronHost = Boolean(browserAudit?.isElectronHost);
-  const openInBrowser = (window as Window & { envguardDesktop?: { openInBrowser?: () => Promise<void> } }).envguardDesktop?.openInBrowser;
+  const desktopBridge = (window as Window & { envguardDesktop?: { openInBrowser?: () => Promise<void>; relaunchAsAdmin?: () => Promise<void> } }).envguardDesktop;
+  const openInBrowser = desktopBridge?.openInBrowser;
+  const relaunchAsAdmin = desktopBridge?.relaunchAsAdmin;
+  const hasStunFirewallRule = firewallRules.some((r) => r.name === 'ExitGuard_Block_STUN_UDP');
   const effectiveBrowserSignals = isElectronHost ? realBrowserAudit?.signals || [] : browserAudit?.signals || [];
 
   const filteredSignals = useMemo(() => {
@@ -102,12 +119,14 @@ export const ChecksTab: React.FC<Props> = ({
                     ? '物理直连漏流'
                     : activeProbes.udp53.splitDnsCnEgress
                       ? '分流含国内DNS'
-                      : '正常'}
+                      : activeProbes.udp53.status === 'untested'
+                        ? '未响应/未完成'
+                        : '正常'}
                 </span>
               </div>
-              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{activeProbes.udp53.summary}</div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{maskIpsInText(activeProbes.udp53.summary, hideIp)}</div>
               <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                {activeProbes.udp53.results.map((r) => `${r.label}: ${r.responded ? `${r.detail} (${r.latencyMs}ms)` : r.detail}`).join(' | ')}
+                {maskIpsInText(activeProbes.udp53.results.map((r) => `${r.label}: ${r.responded ? `${r.detail} (${r.latencyMs}ms)` : r.detail}`).join(' | '), hideIp)}
               </div>
             </div>
 
@@ -119,13 +138,69 @@ export const ChecksTab: React.FC<Props> = ({
                     ? '默认路由泄露'
                     : activeProbes.stun.status === 'warn'
                       ? '物理网卡可绕过'
-                      : '已阻断/一致'}
+                      : activeProbes.stun.status === 'untested'
+                        ? '未完成/DNS失败'
+                        : '已阻断/一致'}
                 </span>
               </div>
-              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{activeProbes.stun.summary}</div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{maskIpsInText(activeProbes.stun.summary, hideIp)}</div>
               <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                {activeProbes.stun.results.map((r) => `[${r.scopeLabel || '默认'}] ${r.host}: ${r.detail}`).join(' | ')}
+                {maskIpsInText(activeProbes.stun.results.map((r) => `[${r.scopeLabel || '默认'}] ${r.host}: ${r.detail}`).join(' | '), hideIp)}
               </div>
+              {(activeProbes.stun.status === 'warn' || activeProbes.stun.status === 'risk') && systemEnv && !systemEnv.isAdmin && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'rgba(245, 158, 11, 0.1)',
+                    border: '1px solid rgba(245, 158, 11, 0.28)',
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <span>
+                    非误报：Windows 下显式绑定物理网卡发 UDP 会绕过 TUN。当前未以管理员权限运行，防火墙 STUN 阻断尚未激活。
+                  </span>
+                  {relaunchAsAdmin ? (
+                    <button className="btn btn-sm btn-primary" onClick={() => relaunchAsAdmin()}>
+                      <ShieldCheck size={12} /> 以管理员重启并自动拦截
+                    </button>
+                  ) : (
+                    <button className="btn btn-sm" onClick={onJumpProtection}>
+                      <Wrench size={12} /> 前往防护面板
+                    </button>
+                  )}
+                </div>
+              )}
+              {(activeProbes.stun.status === 'warn' || activeProbes.stun.status === 'risk') && systemEnv?.isAdmin && !hasStunFirewallRule && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'rgba(245, 158, 11, 0.1)',
+                    border: '1px solid rgba(245, 158, 11, 0.28)',
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <span>当前尚未启用 ExitGuard STUN UDP 出站防火墙阻断规则，开启后可拦截物理网卡绕过。</span>
+                  <button className="btn btn-sm btn-primary" onClick={onJumpProtection}>
+                    <Wrench size={12} /> 前往开启拦截
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="toggle-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
@@ -246,7 +321,7 @@ export const ChecksTab: React.FC<Props> = ({
                   </div>
                   <div style={{ fontWeight: 600, fontSize: 13.5 }}>{sig.label}</div>
                   <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {sig.value}
+                    {maskIpsInText(sig.value, hideIp)}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <span className={`pill ${feas.cls}`} style={{ fontSize: 10.5 }}>
@@ -261,7 +336,7 @@ export const ChecksTab: React.FC<Props> = ({
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
                       <div>
                         <strong>实际采样值：</strong>
-                        <span className="mono" style={{ color: 'var(--text-primary)' }}>{sig.value}</span>
+                        <span className="mono" style={{ color: 'var(--text-primary)' }}>{maskIpsInText(sig.value, hideIp)}</span>
                       </div>
                       <span className={`pill ${feas.cls}`}>{feas.label}</span>
                     </div>

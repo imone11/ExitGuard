@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-blue.svg)](#快速开始)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-green.svg)](#方式二从源码运行或自行打包)
-[![Version](https://img.shields.io/badge/Version-v1.9.1-cyan.svg)](#版本演进记录)
+[![Version](https://img.shields.io/badge/Version-v2.2.9-cyan.svg)](#版本演进记录)
 
 ---
 
@@ -33,57 +33,33 @@ ExitGuard 所有网络防护规则均支持**随软件运行自动生效、退�
 | **第 2 层：本地 TUN 看门狗** | **2 秒内** | 纯本地内存轮询 `os.networkInterfaces()`（**0 网络流量、不联网、永不触发限流**），每 2 秒监测 TUN 虚拟网卡状态 | 代理客户端崩溃或误关 TUN 后，2 秒内立即告警并在开启硬熔断时自动合闸 |
 | **第 3 层：轻量出口 IP 心跳** | **5～10 秒** | 默认每 **10 秒**（可选 **5 秒极速心跳**）仅请求 `cloudflare.com/cdn-cgi/trace`（约 150 字节，不消耗地理 API 额度、不高频刷 `claude.ai`）；**仅当出口 IP 真发生变化时**才触发完整地理归属核验与漂移判定 | 节点自动切换或服务商更换出口 IP 时，5～10 秒内发现并执行锚定熔断 |
 
-### 漂移硬熔断（秒断旧连接，零浏览器数据破坏）
-当检测到出口偏离你锁定的锚点（国家 / 州省 / 城市 / 精确 IPv4）或 TUN 掉线时，硬熔断按顺序执行：
-1. 实时解析目标 AI 域名 IPv4 / IPv6，下发 `ExitGuard_Drift_KillSwitch_V4/V6` 出站阻断规则，**瞬间掐断 Chrome / 桌面端已经建立的 TCP 与 HTTP/3 QUIC 长连接**；
-2. 写入 Windows `hosts` 阻断区块（`0.0.0.0` / `::`），并执行 **`ipconfig /flushdns`** 清空系统 DNS 缓存；
-3. **绝对不强制重启浏览器，1 字节不删历史记录、书签、Cookie 或登录态**；
-4. 点击 **「解除锁定」** 时，一键同步移除熔断防火墙规则、恢复 `hosts` 并刷新系统 DNS（兼容清理旧版 `EnvGuardWB` 遗留区块与规则）。
+### 漂移硬熔断、防抖与自动恢复（零浏览器数据破坏）
+1. **防抖与未验证容错**：单次探测超时记为 `unverified` 仅记录不误杀；常规国家/地区/IP 漂移默认连续确认 **2 次**才合闸；**受限地区（CN/HK/RU 等，Fail-Closed 兜底，即使未设锚点）与 TUN 掉线保持即时秒断**。
+2. **多维度秒断隔离**：实时解析目标 AI 域名真实公网 IP（支持 FakeIP 环境下自动过滤 `198.18.0.0/15` 并走 DoH 兜底解析），下发 `ExitGuard_Drift_KillSwitch_V4/V6` 与 **Per-App 桌面应用出站阻断（Claude / ChatGPT / Antigravity，绝不误伤浏览器与终端）**，同步写入 Windows `hosts` 阻断块并刷新系统 DNS。
+3. **回归合规自动解锁 & WAL 零残留自愈**：所有系统变更前均先写入 `.data/journal.json`（WAL 事务账本）；切回合规节点连续稳定 2 次后支持**自动解除熔断**并弹出 **Windows 原生桌面 Toast 通知**；异常断电/强杀进程后下次启动自动清算残留，也可随时通过托盘菜单、运行 `npm run cli:restore` 或双击 `emergency-restore.bat` 一键零残留恢复网络。
+4. **绝对不强制重启浏览器，1 字节不删历史记录、书签、Cookie 或登录态**。
 
 ---
 
-## 功能模块一览（5 大简洁页面）
+## 功能模块一览（7 大专业页面）
 
-### 1. 概览总控
-- **电脑与终端全局体检**：第一时间展示终端/系统环境风险、多视角公网出口 IP、代理链路与负向探测结果，**不编造任何虚构的“IP 纯净度评分”或拍脑袋的 0-100 浏览器风险分**。
-- **滚动时间窗口漂移 / 掉线统计**：按 **近 6 小时 / 近 24 小时** 滚动统计出口漂移与 TUN 掉线次数（自动淘汰 24 小时前的过期记录），支持卡片内一键切换 `6h / 24h` 与随时 **`清零`**。
-- **真实外部浏览器同步**：桌面端不拿 Electron 自身内置窗口的语言/WebRTC 当作误报；点「在日常浏览器复检」在 Chrome/Edge 打开本地面板一次，真实浏览器的 WebRTC/时区/语言检测结果会自动同步回桌面端与导出报告。
-
-### 2. 检测与负向探测
-- **TUN 虚拟网卡识别**：完整支持 `sing-box` / WireGuard 分段默认路由（`0.0.0.0/1`、`128.0.0.0/*`）与 Clash/Mihomo 路由，并带 `route print -4` 兜底解析。
-- **DNS 漏流与出口溯源 (UDP/53)**：区分「物理网卡直连 `223.5.5.5` 明文漏流」、「AI 域名代理校验 (`claude.ai`)」与「`whoami.akamai.net` 真实 DNS 出口溯源」，准确区分代理分流与真实漏流。
-- **STUN UDP 双路径探测**：同时测试系统默认路由与**显式绑定物理网卡**（模拟真实 WebRTC 绕行行为）。
-- **终端与本地 AI 环境体检**：
-  - 检查 User / Process 级 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 与 `git config --global` 代理目标端口是否真实可达；
-  - 检查 `NODE_TLS_REJECT_UNAUTHORIZED`、自定义 CA、`TZ`、`LANG` 环境变量；
-  - 准确以 UTF-8 读取 Windows 时区、系统区域与显示语言；
-  - 识别代理内核并发状态（正确区分 `v2rayN` 标准 TUN 的 `xray.exe + sing-box.exe` 双核协同与多套代理客户端冲突）。
-
-### 3. 出口锚定与规则
-- **多视角出口一致性核验**：并行检测主出口、Cloudflare、Claude AI、ChatGPT 四个视角的真实出口 IP 与节点，一眼识别是否发生分流分裂。
-- **出口锚定策略**：支持锁定 **国家 / 州省 / 城市 / 精确 IPv4**，配合后台 5s/10s 心跳与漂移硬熔断。
-- **防护前 / 后基线对比**：一键记录防护前基线快照，直观对比防护前后风险变化。
-- **AI 专用分流规则生成器**：一键生成覆盖 Claude / OpenAI / Gemini 与 QUIC 拦截的 Clash / FlClash / Mihomo **YAML 规则**与 **JS 覆写脚本**。
-
-### 4. 本机防护与修复
-- **运行期自动防漏流开关**：自由勾选 QUIC (`UDP 443`)、STUN UDP、物理网卡防直连 AI 与 IPv6 阻断策略；软件关闭时自动撤销。
-- **可回滚系统时区对齐**：根据当前出口 IP 所在时区一键对齐 Windows 系统时区，修改前自动保存原始时区快照。
-- **受管隔离浏览器（免管理员）**：使用独立临时资料目录拉起本机 Chrome/Edge，自动附加 `--lang=en-US`、`--disable-quic`、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`，不污染日常浏览器。
-- **防误连锁定与快照回滚台账**：每次修改 `hosts` 或系统时区前均在 `.data/backups/` 自动留档，随时可一键还原。
-
-### 5. 复盘报告与清洗
-- **4 大类脱敏健康复盘报告**：汇总网络链路、终端/浏览器、本机 AI 客户端（含近 14 天 Claude 日志只读线索扫描）与近 24 小时稳定性溯源，一键导出自动脱敏 IP 与主机名的 Markdown 报告（`exitguard-report-YYYY-MM-DD.md`）。
-- **本地二进制元数据清洗**：纯 Node.js 本地剥离 **PNG / JPEG / PDF** 中的 EXIF、XMP、软件名与中文路径指纹（PDF 采用原地字节抹除，保持 `xref` 偏移完整不损坏文件）。
+1. **概览总控**：全局环境状态、公网出口与多视角一致性、主动漏流探测、近 `6h / 24h` 滚动漂移/掉线窗口、真实外部浏览器复检同步。
+2. **检测与负向探测**：TUN 分段路由识别、UDP/53 探测（兼容 FakeIP）、默认与物理网卡双路径 STUN（支持 IPv4/IPv6 解码）、IPv6 暴露与终端代理/TLS 体检。
+3. **防线与进程实况**：自动识别本机 AI 桌面端（含 Microsoft Store MSIX 与 `language_server.exe`、`resources\codex.exe`、`cowork-svc.exe` 等伴生联网引擎）与终端 CLI（穿透 npm 垫片直达原生 `claude.exe` / `codex.exe` / `agy.exe`），支持单应用一键隔离、孤儿进程清理与 MSIX 路径更新自动刷新。
+4. **出口锚定与规则**：国家/州省/城市/精确 IPv4 锚定、分平台独立白名单（Per-Target 精准隔离）、防护前后基线对比、Clash / FlClash / Mihomo 规则与安全 JS 覆写脚本生成（自动补建缺失策略组与 DNS 兜底）。
+5. **本机防护与防火墙**：运行期双栈（物理网卡 IPv4 + 公网 IPv6）防直连、QUIC / STUN 阻断、Per-App 独立程序（桌面端 + 伴生引擎 + 原生 CLI）防直连、防误连 hosts 锁定与受管隔离浏览器。
+6. **系统环境与告警**：Windows 时区与地区 (GeoID) / 定位隐私可逆对齐、免 UAC 计划任务开机自启（新版便携包自动同步路径）、Windows DPAPI 加密 Webhook 远程告警（飞书/钉钉/Telegram/通用）与 WAL 账本零残留回滚。
+7. **复盘报告与清洗**：4 大类脱敏健康复盘报告（导出 Markdown）与本地二进制元数据清洗（PNG / JPEG / PDF）。
 
 ---
 
 ## 快速开始
 
 ### 方式一：直接运行 Windows 便携版（普通用户推荐）
-1. 前往 [Releases 页面](https://github.com/imone11/ExitGuard/releases/latest) 下载单文件便携版 **`ExitGuard-Portable-1.9.1.exe`**，或下载绿色压缩包 **`ExitGuard-v1.9.1-win-x64.zip`** 解压后运行根目录的 `ExitGuard.exe`。
+1. 前往 [Releases 页面](https://github.com/imone11/ExitGuard/releases/latest) 下载单文件便携版 **`ExitGuard-Portable-2.2.5.exe`**。
 2. **右键 → 以管理员身份运行**（防火墙防漏流、hosts 熔断与时区对齐需要 Windows 管理员权限；非管理员模式仍可使用全部只读探测、报告导出、元数据清洗与隔离浏览器功能）。
 3. 正常启动你自己的代理软件（如 `v2rayN` 或 `Clash Verge Rev` 的 TUN 模式），ExitGuard 会自动进入守护状态。
-4. 点击右上角关闭按钮会**最小化到系统托盘**继续后台守护；右键托盘图标可「在浏览器中打开本地面板」、「以管理员身份重启」或彻底退出（退出时自动清除所有运行期防火墙规则）。
+4. 点击右上角关闭按钮会**最小化到系统托盘**继续后台守护（托盘图标右下角带 **绿 / 黄 / 红** 实时状态点）；右键托盘图标可快速复检、一键零残留恢复或彻底退出（退出时自动清除所有运行期防火墙规则）。
 
 ### 方式二：从源码运行或自行打包（开发者推荐）
 
@@ -111,6 +87,8 @@ npm run desktop:dev
 ```powershell
 npm run typecheck       # TypeScript 静态类型检查
 npm test                # 运行 Node.js 单元测试
+npm run cli:check       # 独立只读合规巡检 CLI (退出码 0=通过 / 2=异常 / 1=未验证)
+npm run cli:restore     # 独立一键零残留应急恢复 CLI（亦支持双击 emergency-restore.bat）
 npm run build           # 构建生产前端至 dist/
 npm run desktop:build   # 打包 Windows x64 便携 EXE（输出至 release/）
 ```
@@ -119,7 +97,7 @@ npm run desktop:build   # 打包 Windows x64 便携 EXE（输出至 release/）
 
 ## 隐私、安全与可回滚承诺
 
-- **纯本地回环运行**：后端仅监听 `127.0.0.1:3880`，校验 `Origin` 与随机生成的会话令牌 (`X-EnvGuard-Token`)，绝不暴露到局域网，无任何云端遥测或数据上传。
+- **纯本地回环运行与外部请求透明**：后端仅监听 `127.0.0.1:3880`，强制校验 `Host`、`Origin` 端口、`Sec-Fetch-Site` 与随机生成的会话令牌 (`X-EnvGuard-Token`)，绝不暴露到局域网，**无作者云端遥测**（仅在出口检测时访问公共地理 IP 与 Cloudflare Trace 接口，且对同一 IP 启用 15 分钟本地缓存）。
 - **绝不触碰敏感凭据**：不读取浏览器 Cookie、密码库、Token 或代理软件的订阅/节点密码库，不修改代理客户端自身配置。
 - **100% 可逆与兜底恢复**：
   - 所有防火墙规则均带 `ExitGuard_` 前缀，退出应用自动清除；
@@ -137,18 +115,26 @@ npm run desktop:build   # 打包 Windows x64 便携 EXE（输出至 release/）
 ExitGuard/
 ├── electron/               # Electron 桌面主进程、preload、系统托盘与退出同步清理
 ├── server/                 # Node.js 本机回环服务与核心引擎
-│   ├── index.mjs           # HTTP API、2s TUN 看门狗、5/10s 轻量心跳与启停生命周期
-│   ├── probes.mjs          # TUN/分段路由、UDP 53 DNS、双路径 STUN、IPv6 与终端环境探测
-│   ├── exitMonitor.mjs     # 多视角出口核验、漂移判定、IP 脱敏与时区映射
-│   ├── protection.mjs      # 防火墙阻断、漂移秒断 Kill Switch、hosts 锁、时区与隔离浏览器
+│   ├── index.mjs           # HTTP API、2s TUN/网卡看门狗、5/10s 轻量心跳与启停生命周期
+│   ├── probes.mjs          # TUN/分段路由、IPv6、SOCKS5/HTTP 代理与终端环境探测
+│   ├── dnsStunProbes.mjs   # UDP/53 DNS 与双路径 STUN (IPv4/IPv6 + FakeIP DoH) 探测
+│   ├── ipUtils.mjs         # 公网路由 IP、FakeIP 与离线前缀纯函数工具
+│   ├── exitMonitor.mjs     # 多视角出口核验、并发地理竞速+缓存、漂移判定与脱敏
+│   ├── protection.mjs      # 双栈物理防直连、Per-App 隔离、漂移熔断、hosts 锁与应急恢复
+│   ├── osAlignment.mjs     # 系统时区、地区 (GeoID)、免 UAC 开机自启与受管隔离浏览器
+│   ├── managedApps.mjs     # 桌面端（MSIX + 伴生子引擎）与原生 CLI 穿透探测、进程与孤儿治理
+│   ├── guardEngine.mjs     # 防抖、unverified 容错、Fail-Closed 与自动恢复状态机
+│   ├── journal.mjs         # WAL 崩溃恢复事务账本
+│   ├── webhookNotifier.mjs # DPAPI 加密远程告警（飞书/钉钉/Telegram）与重试队列
 │   ├── healthAudit.mjs     # 4 大类复盘健康报告与脱敏 Markdown 生成
-│   ├── clashRules.mjs      # Claude / OpenAI / Gemini 专用 Clash YAML & JS 规则生成
+│   ├── clashRules.mjs      # Claude / OpenAI / Gemini 专用 Clash YAML & 安全 JS 覆写生成
 │   ├── metadataSanitizer.mjs # PNG / JPEG / PDF 本地二进制元数据清洗
+│   ├── cli.mjs             # 独立只读巡检 (--check) 与零残留应急恢复 (--restore) CLI
 │   └── state.mjs           # 本地状态持久化、24h 滚动窗口统计与快照备份
 ├── web/                    # React 19 + TypeScript + Vite 前端工作台
 │   └── src/
-│       ├── components/     # OverviewTab / ChecksTab / ExitRulesTab / ProtectionTab / AuditSanitizerTab
-│       └── detection/      # 浏览器侧真实信号采集（WebRTC / 时区 / 语言 / UA）
+│       ├── components/     # Overview / Checks / ManagedApps / ExitRules / Protection / SystemAlerts / AuditSanitizer
+│       └── detection/      # 浏览器侧真实信号采集（WebRTC IPv4+IPv6 / 时区 / 语言 / UA）
 ├── scripts/                # 开发启动与桌面图标生成脚本
 ├── tests/                  # Node.js 单元测试
 ├── start.bat               # 一键本地启动脚本
@@ -161,6 +147,24 @@ ExitGuard/
 
 ## 版本演进记录
 
+- **v2.2.9**：启动即护与开机 0 秒防裸连升级：
+  - **打开软件自动开启环境防护**：统一启动期与手动激活逻辑，升级配置自动迁移启用 `autoSessionGuard`，解决首屏竞态与管理员检测在关闭 Server 服务时的误判，打开即进入已防护状态。
+  - **退出/重启保持物理防直连常驻（开机 0 秒防裸连）**：默认启用 `persistAntiDirectOnExit`，退出软件或重启电脑时仅清理会话期规则（QUIC/STUN/IPv6），保留物理网卡及 Per-App 防直连规则，彻底堵死开机代理未就绪前桌面客户端与伴生服务抢跑裸连；手动点击「关闭防护并回滚」「清理全部托管规则」或运行 `emergency-restore.bat` 仍一键全量清空。
+  - **受管应用防火墙标签可读性优化**：在「防线与进程实况」中直接标注每条 Per-App 规则对应的具体 `.exe` 程序名（如主程序与各伴生联网引擎），悬停可查看完整规则名与路径。
+- **v2.2.5**：全面安全、双栈防护与工程化升级：
+  - **桌面端伴生联网引擎 + 原生 CLI 穿透纳管**：自动识别并成组锁定 `language_server.exe`（反重力）、`resources\codex.exe` / `app\ChatGPT.exe` / `cua_node`（Codex 商店版）、`cowork-svc.exe`（Claude 桌面版），以及 npm 垫片下的原生 `claude.exe` / `codex.exe` / `agy.exe`，并支持 MSIX 商店版静默更新后自动刷新规则。
+  - **双栈物理网卡防直连（IPv4 + 公网 IPv6）**：同步阻断物理网卡公网 IPv6 直连 AI 与 Per-App IPv6 绕过，并在物理网卡 IP 变更时自动刷新。
+  - **探测准确度与本地安全加固**：修复本地回环 CORS 端口限制与 Host DNS Rebinding 校验；修复 FakeIP 下的 DNS/STUN 假阳性与离线 CN 前缀跨区误杀；引入 `untested` 未完成状态；WebRTC 与 STUN 均支持 IPv6 解析；地理查询改并发竞速 + 15 分钟 IP 缓存。
+  - **体验细节**：全界面统一支持「隐藏 IP」、托盘图标动态绿/黄/红状态点、开机自启自动检测并同步新版便携包路径、Clash JS 覆写自动补建缺失策略组、后端拆分为 `ipUtils` / `dnsStunProbes` / `osAlignment` 模块。
+- **v2.1.0**：进阶门禁与运维体验全面补齐：
+  - **分平台独立白名单策略（Per-Target）**：支持为 Claude / OpenAI / Gemini 分别配置允许的 ISO 国家码与可选 IPv4 白名单；单平台越界时硬熔断仅精准隔离该平台域名与桌面应用，互不连坐。
+  - **受管 GUI 进程可选终止（区分 GUI 与 CLI）**：严格白名单仅限 `claude.exe / ChatGPT.exe / Codex.exe / Antigravity.exe`，绝不误杀浏览器、终端、Node 或 IDE。
+  - **Webhook 远程告警（DPAPI 加密 + 持久化重试队列）**：支持飞书（含 HMAC-SHA256 加签）、钉钉、Telegram 与通用 JSON Webhook，自动脱敏 IP 与主机名，失败自动指数退避重试。
+  - **Windows 系统地区 (GeoID) 与定位隐私可逆对齐**：同步系统区域并可选关闭 Windows 定位服务访问权限（`ConsentStore\location=Deny`），写入备份与 WAL 账本随时一键回滚。
+  - **免 UAC 计划任务开机自启**：注册 `ExitGuard_AutoStart` 最高权限登录任务，开机静默最小化到托盘守护。
+- **v2.0.0**：核心安全与可靠性全面加固（借鉴业界门禁最佳实践）：
+  - **P0 漏洞修复**：新增纯 Node.js **SOCKS5 代理探针**并**严禁代理失效时静默回退裸连**；修复 FakeIP (`198.18.0.0/15`) 导致物理网卡防直连与熔断 IP 失效问题（叠加 DoH 真实公网 IP 解析 + **Per-App AI 桌面应用出站隔离**）；新增 **Windows Defender 防火墙配置开关状态检测**与一键开启；升级 **Fail-Closed 受限区兜底**（未设锚点落入受限区也告警/熔断）与 **Claude/ChatGPT 多视角漂移联合判定**。
+  - **P1 工程闭环**：引入 **WAL 崩溃恢复账本（`journal.json`）** 与启动自愈；新增独立应急 CLI（`server/cli.mjs --check / --restore`）与 `emergency-restore.bat`；上线 **熔断防抖 + `unverified` 容错 + 回归合规自动解锁** 状态机；接入 **Windows 原生桌面 Toast 通知（注册 AUMID、IP 自动脱敏）** 与动态托盘快捷复检/一键恢复。
 - **v1.9.1**：概览卡片「漂移 / 掉线」计数从永久历史累计升级为 **近 6 小时 / 近 24 小时滚动时间窗口**，支持卡片内一键切换 `6h / 24h` 与手动 `清零`；复盘报告同步按近 24 小时评估。
 - **v1.9.0**：回归极简零冲突架构——移除易与专业代理软件冲突的内置代理/第三方启停实验模块，专注做好与专业代理软件协同的实测诊断与三层防护。
 - **v1.6.0**：上线三层极速防护（**0ms** 物理网卡防直连 AI + **2s** 零流量 TUN 看门狗 + **5s/10s** 轻量 Cloudflare Trace 心跳）。

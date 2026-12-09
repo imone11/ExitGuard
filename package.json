@@ -1,6 +1,6 @@
 {
   "name": "exitguard",
-  "version": "1.9.1",
+  "version": "2.2.9",
   "private": true,
   "author": "ExitGuard Contributors",
   "license": "MIT",
@@ -16,6 +16,8 @@
     "dev": "node scripts/dev.mjs",
     "build": "vite build",
     "start": "node server/index.mjs --open",
+    "cli:check": "node server/cli.mjs --check",
+    "cli:restore": "node server/cli.mjs --restore",
     "icon:make": "node scripts/make-icon.mjs",
     "desktop:dev": "npm run build && electron .",
     "desktop:build": "npm run icon:make && npm run build && electron-builder --win --x64",
@@ -43,10 +45,12 @@
           "arch": ["x64"]
         }
       ],
-      "icon": "electron/icon.ico"
+      "icon": "electron/icon.ico",
+      "requestedExecutionLevel": "requireAdministrator"
     },
     "portable": {
-      "artifactName": "ExitGuard-Portable-${version}.exe"
+      "artifactName": "ExitGuard-Portable-${version}.exe",
+      "requestExecutionLevel": "admin"
     }
   },
   "dependencies": {

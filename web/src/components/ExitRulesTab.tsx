@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Anchor, Camera, Copy, FileCode2, GitCompare, RefreshCw, ShieldAlert } from 'lucide-react';
 import { apiPost } from '../api';
-import type { ActiveProbes, AnchorMode, BrowserAuditResult, ExitInfo, PersistedState, PlatformId } from '../types';
+import type { ActiveProbes, AnchorMode, BrowserAuditResult, ExitInfo, PersistedState, PlatformEvalResult, PlatformId, PlatformPolicy, SystemEnv } from '../types';
 
 interface Props {
   exitInfo: ExitInfo | null;
+  systemEnv?: SystemEnv | null;
   state: PersistedState | null;
+  platformResults: Record<string, PlatformEvalResult>;
   activeProbes: ActiveProbes | null;
   browserAudit: BrowserAuditResult | null;
+  hideIp?: boolean;
   onRefreshExit: () => Promise<void>;
   onUpdateAnchor: (mode: AnchorMode) => Promise<void>;
   onUpdateSettings: (patch: Partial<PersistedState['settings']>) => Promise<void>;
@@ -15,11 +18,27 @@ interface Props {
   notify: (msg: string) => void;
 }
 
+function fmtIp(ip: string | undefined, hide: boolean) {
+  if (!ip) return '--';
+  if (!hide) return ip;
+  const p = ip.split('.');
+  return p.length === 4 ? `${p[0]}.${p[1]}.*.*` : `${ip.slice(0, 6)}***`;
+}
+
+const PLATFORM_LABELS: Record<PlatformId, string> = {
+  claude: 'Claude (claude.ai)',
+  openai: 'OpenAI / Codex (chatgpt.com)',
+  gemini: 'Gemini (gemini.google.com)'
+};
+
 export const ExitRulesTab: React.FC<Props> = ({
   exitInfo,
+  systemEnv,
   state,
+  platformResults,
   activeProbes,
   browserAudit,
+  hideIp = false,
   onRefreshExit,
   onUpdateAnchor,
   onUpdateSettings,
@@ -31,6 +50,53 @@ export const ExitRulesTab: React.FC<Props> = ({
   const [blockQuic, setBlockQuic] = useState(true);
   const [ruleOutput, setRuleOutput] = useState<{ yaml: string; jsOverride: string; ruleCount: number } | null>(null);
   const [checkingExit, setCheckingExit] = useState(false);
+  const [policyDrafts, setPolicyDrafts] = useState<Record<PlatformId, { enabled: boolean; countriesText: string; ipsText: string }>>({
+    claude: { enabled: false, countriesText: '', ipsText: '' },
+    openai: { enabled: false, countriesText: '', ipsText: '' },
+    gemini: { enabled: false, countriesText: '', ipsText: '' }
+  });
+
+  useEffect(() => {
+    const pp = state?.settings.platformPolicies;
+    if (!pp) return;
+    setPolicyDrafts({
+      claude: {
+        enabled: Boolean(pp.claude?.enabled),
+        countriesText: (pp.claude?.allowedCountries || []).join(', '),
+        ipsText: (pp.claude?.allowedIps || []).join(', ')
+      },
+      openai: {
+        enabled: Boolean(pp.openai?.enabled),
+        countriesText: (pp.openai?.allowedCountries || []).join(', '),
+        ipsText: (pp.openai?.allowedIps || []).join(', ')
+      },
+      gemini: {
+        enabled: Boolean(pp.gemini?.enabled),
+        countriesText: (pp.gemini?.allowedCountries || []).join(', '),
+        ipsText: (pp.gemini?.allowedIps || []).join(', ')
+      }
+    });
+  }, [state?.settings.platformPolicies]);
+
+  const handleSavePlatformPolicies = async () => {
+    const payload = {} as Record<PlatformId, PlatformPolicy>;
+    for (const id of ['claude', 'openai', 'gemini'] as PlatformId[]) {
+      const d = policyDrafts[id];
+      payload[id] = {
+        enabled: d.enabled,
+        allowedCountries: d.countriesText
+          .split(/[\s,，;]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter((s) => /^[A-Z]{2}$/.test(s)),
+        allowedIps: d.ipsText
+          .split(/[\s,，;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      };
+    }
+    await onUpdateSettings({ platformPolicies: payload });
+    notify('已保存分平台独立白名单策略（越界时仅精准隔离对应平台）');
+  };
 
   const platforms: PlatformId[] = state?.settings.platforms || ['claude', 'openai', 'gemini'];
 
@@ -102,7 +168,7 @@ export const ExitRulesTab: React.FC<Props> = ({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
               <div className="toggle-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>出口 IPv4</span>
-                <span className="mono" style={{ fontSize: 15, fontWeight: 700 }}>{exitInfo.ip}</span>
+                <span className="mono" style={{ fontSize: 15, fontWeight: 700 }}>{fmtIp(exitInfo.ip, hideIp)}</span>
               </div>
               <div className="toggle-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>地理归属 / 时区</span>
@@ -125,7 +191,7 @@ export const ExitRulesTab: React.FC<Props> = ({
             <strong>出口锚定模式：</strong>
             {state?.settings.anchor.mode === 'off'
               ? '未开启'
-              : `已锁定 (${state?.settings.anchor.mode}) → ${state?.settings.anchor.countryCode} / ${state?.settings.anchor.city || state?.settings.anchor.region} / ${state?.settings.anchor.ip}`}
+              : `已锁定 (${state?.settings.anchor.mode}) → ${state?.settings.anchor.countryCode} / ${state?.settings.anchor.city || state?.settings.anchor.region} / ${fmtIp(state?.settings.anchor.ip, hideIp)}`}
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, marginBottom: 14 }}>
             {([
@@ -145,18 +211,81 @@ export const ExitRulesTab: React.FC<Props> = ({
             ))}
           </div>
 
-          <div className="toggle-row">
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 13 }}>出口漂移自动硬熔断（防火墙秒掐断旧连接 + hosts + 刷系统 DNS）</div>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                监测到出口偏离锚点时，自动用防火墙封锁目标 AI 活动 IP 瞬间切断已有长连接，并锁 hosts 与刷新系统 DNS（不重启浏览器、不删浏览记录/Cookie，需管理员权限）。
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="toggle-row">
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>出口漂移自动硬熔断（防火墙秒掐断旧连接 + Per-App + hosts + 刷 DNS）</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  监测到出口偏离锚点或落入受限区时，自动封锁目标 AI 活动 IP 与受管桌面应用出站、锁 hosts 并刷新系统 DNS（不重启浏览器、不删记录/Cookie）。
+                </div>
               </div>
+              <input
+                type="checkbox"
+                checked={Boolean(state?.settings.driftHardCut)}
+                onChange={(e) => onUpdateSettings({ driftHardCut: e.target.checked })}
+              />
             </div>
-            <input
-              type="checkbox"
-              checked={Boolean(state?.settings.driftHardCut)}
-              onChange={(e) => onUpdateSettings({ driftHardCut: e.target.checked })}
-            />
+
+            <div className="toggle-row">
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>受限区 Fail-Closed 兜底防护（推荐）</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  即使未设置出口锚点，只要主出口或 Claude/ChatGPT 多视角落入受限地区（CN/HK/RU 等），立即触发告警并在开启硬熔断时 1 次秒断。
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={state?.settings.failClosedRestricted ?? true}
+                onChange={(e) => onUpdateSettings({ failClosedRestricted: e.target.checked })}
+              />
+            </div>
+
+            <div className="toggle-row">
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>常规漂移防抖确认次数（防网络抖动误熔断）</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  单次超时记为未验证（unverified）不误杀；常规国家/城市/IP 漂移需连续确认达标才合闸（受限区与 TUN 掉线始终即时响应）。
+                </div>
+              </div>
+              <select
+                className="select"
+                style={{ width: 118 }}
+                value={state?.settings.driftDebounceCount ?? 2}
+                onChange={(e) => onUpdateSettings({ driftDebounceCount: Number(e.target.value) })}
+              >
+                <option value={1}>1 次 (即时)</option>
+                <option value={2}>连续 2 次 (推荐)</option>
+                <option value={3}>连续 3 次</option>
+              </select>
+            </div>
+
+            <div className="toggle-row">
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>回归合规节点后自动解锁恢复</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  硬熔断合闸后，若切回合规节点并连续 2 次通过核验，自动移除熔断隔离、恢复 hosts 并弹出桌面通知。
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={state?.settings.autoRecoverOnCompliant ?? true}
+                onChange={(e) => onUpdateSettings({ autoRecoverOnCompliant: e.target.checked })}
+              />
+            </div>
+
+            <div className="toggle-row">
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>严禁探针静默回退裸连（支持 HTTP / SOCKS5）</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  未检测到 TUN 且无代理、或配置的代理失效时，拒绝回退直连探测 AI 域名，防止探针本身暴露真实公网 IP。
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={state?.settings.noDirectFallback ?? true}
+                onChange={(e) => onUpdateSettings({ noDirectFallback: e.target.checked })}
+              />
+            </div>
           </div>
         </div>
 
@@ -194,8 +323,8 @@ export const ExitRulesTab: React.FC<Props> = ({
                 </tr>
                 <tr>
                   <td>出口地区 / IP</td>
-                  <td className="mono">{baseline.exitCountry || '--'} · {baseline.exitIp || '--'}</td>
-                  <td className="mono">{exitInfo?.countryCode || '--'} · {exitInfo?.ip || '--'}</td>
+                  <td className="mono">{baseline.exitCountry || '--'} · {fmtIp(baseline.exitIp, hideIp)}</td>
+                  <td className="mono">{exitInfo?.countryCode || '--'} · {fmtIp(exitInfo?.ip, hideIp)}</td>
                 </tr>
                 <tr>
                   <td>TUN 虚拟网卡</td>
@@ -215,11 +344,84 @@ export const ExitRulesTab: React.FC<Props> = ({
                 <tr>
                   <td>系统时区</td>
                   <td className="mono">{baseline.timezone || '--'}</td>
-                  <td className="mono">{Intl.DateTimeFormat().resolvedOptions().timeZone}</td>
+                  <td className="mono">{systemEnv?.windowsTimezone || systemEnv?.ianaTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone}</td>
                 </tr>
               </tbody>
             </table>
           )}
+        </div>
+      </div>
+
+      {/* Per-Platform Independent Allowlist Matrix */}
+      <div className="card" style={{ marginBottom: 18 }}>
+        <div className="card-header" style={{ flexWrap: 'wrap' }}>
+          <h2 className="card-title">
+            <Anchor size={16} color="var(--accent-cyan)" /> 分平台独立白名单策略（Per-Target 精准隔离，互不连坐）
+          </h2>
+          <div style={{ display: 'flex', gap: 8 }}>
+            {exitInfo?.ok && exitInfo.countryCode && (
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  const code = exitInfo.countryCode;
+                  setPolicyDrafts((prev) => ({
+                    claude: { ...prev.claude, countriesText: prev.claude.countriesText || code },
+                    openai: { ...prev.openai, countriesText: prev.openai.countriesText || code },
+                    gemini: { ...prev.gemini, countriesText: prev.gemini.countriesText || code }
+                  }));
+                }}
+              >
+                填入当前国家 ({exitInfo.countryCode})
+              </button>
+            )}
+            <button className="btn btn-sm btn-primary" onClick={handleSavePlatformPolicies}>
+              保存分平台策略
+            </button>
+          </div>
+        </div>
+        <p style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 0, marginBottom: 12 }}>
+          可为 Claude、OpenAI、Gemini 分别设置允许的 ISO 国家码（如 <code>US</code> 或 <code>US, JP, SG</code>）与可选精确 IP 白名单；单个平台越界时硬熔断仅精准隔离该平台域名与桌面应用，不误伤其它平台。
+        </p>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {(['claude', 'openai', 'gemini'] as PlatformId[]).map((pid) => {
+            const draft = policyDrafts[pid];
+            const evalRes = platformResults[pid];
+            return (
+              <div key={pid} className="toggle-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 210 }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.enabled}
+                    onChange={(e) =>
+                      setPolicyDrafts((prev) => ({ ...prev, [pid]: { ...prev[pid], enabled: e.target.checked } }))
+                    }
+                  />
+                  <strong style={{ fontSize: 13 }}>{PLATFORM_LABELS[pid]}</strong>
+                </label>
+                <input
+                  className="input mono"
+                  style={{ flex: 1, minWidth: 150 }}
+                  placeholder="允许国家码，如 US, GB"
+                  value={draft.countriesText}
+                  onChange={(e) =>
+                    setPolicyDrafts((prev) => ({ ...prev, [pid]: { ...prev[pid], countriesText: e.target.value } }))
+                  }
+                />
+                <input
+                  className="input mono"
+                  style={{ flex: 1, minWidth: 165 }}
+                  placeholder="可选允许 IPv4（留空不限 IP）"
+                  value={draft.ipsText}
+                  onChange={(e) =>
+                    setPolicyDrafts((prev) => ({ ...prev, [pid]: { ...prev[pid], ipsText: e.target.value } }))
+                  }
+                />
+                <span className={`pill ${!draft.enabled ? 'pill-info' : evalRes?.status === 'violated' ? 'pill-risk' : evalRes?.status === 'ok' ? 'pill-ok' : 'pill-info'}`}>
+                  {!draft.enabled ? '跟随全局' : evalRes ? (evalRes.status === 'ok' ? `通过 (${evalRes.actualCountry || '--'})` : '已越界') : '待复检'}
+                </span>
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -309,7 +511,7 @@ export const ExitRulesTab: React.FC<Props> = ({
                 {[...state.exitHistory].reverse().slice(0, 15).map((row, idx) => (
                   <tr key={`${row.at}-${idx}`}>
                     <td className="mono">{new Date(row.at).toLocaleTimeString()}</td>
-                    <td className="mono">{row.ip}</td>
+                    <td className="mono">{fmtIp(row.ip, hideIp)}</td>
                     <td>{row.countryCode} {row.city}</td>
                     <td>{row.org || '--'}</td>
                     <td>{row.tunReady ? <span className="pill pill-ok">TUN</span> : <span className="pill pill-warn">非TUN</span>}</td>
